@@ -140,12 +140,27 @@ spruce/
 │   ├── main.rs           # GPUI application entry point
 │   ├── backend/
 │   │   ├── core.rs       # OAuth PKCE, Spotify Web API, cache, local control
+│   │   ├── error.rs      # Typed BackendError/BackendResult
 │   │   ├── models.rs     # API data models and parsers
 │   │   ├── css.rs        # Theme/snippet files under ~/.config/spruce
 │   │   ├── local.rs      # Embedded Soloist local playback manager
 │   │   └── mpris.rs      # MPRIS2 D-Bus player service for Quickshell/Qt
 │   └── ui/
-│       ├── app.rs        # SpruceApp GPUI view, views, drawer, player
+│       ├── app.rs        # SpruceApp state, construction, Render/Drop
+│       ├── app/
+│       │   ├── components.rs # Shared cards, covers, buttons, helpers
+│       │   ├── tasks.rs  # Background tasks, request generations, cancel tokens
+│       │   ├── auth.rs   # Login/sign out
+│       │   ├── state.rs  # Palette, theme, cache snapshot, toasts
+│       │   ├── navigation.rs # Search, history, detail loading
+│       │   ├── library.rs # Home/recent refresh and cache persistence
+│       │   ├── playback.rs # Playback commands and optimistic updates
+│       │   ├── playback_sync.rs # Playback polling, ticker, MPRIS sync
+│       │   ├── transport.rs # Seek, progress drag, volume/mute
+│       │   ├── queue.rs  # Queue refresh and tombstone removal
+│       │   ├── mpris_sync.rs # MPRIS state and command handling
+│       │   ├── settings.rs # Themes, snippets, Soloist, drawer
+│       │   └── views/    # Login, shell, sidebar/topbar, home, search, library, queue, detail, rows, player, bars, menus, drawer
 │       ├── http_client.rs # reqwest-backed GPUI HTTP client for artwork
 │       ├── icons.rs      # Monochrome inline-SVG icon set
 │       ├── input.rs      # Single-line text input element

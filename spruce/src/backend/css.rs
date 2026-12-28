@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::error::{BackendError, BackendResult};
+
 pub const BUILTIN_THEMES: [(&str, &str); 2] = [
     ("Default", include_str!("../../assets/themes/Default.css")),
     (
@@ -36,18 +38,18 @@ pub fn seed_defaults(root: &Path) {
     seed_dir(root.join("snippets"), &BUILTIN_SNIPPETS);
 }
 
-pub fn css_dir(root: &Path, kind: &str) -> Result<PathBuf, String> {
+pub fn css_dir(root: &Path, kind: &str) -> BackendResult<PathBuf> {
     match kind {
         "themes" => Ok(root.join("themes")),
         "snippets" => Ok(root.join("snippets")),
-        _ => Err("Unknown CSS folder.".to_string()),
+        _ => Err(BackendError::invalid_input("Unknown CSS folder.")),
     }
 }
 
-pub fn list(root: &Path, kind: &str) -> Result<Vec<CssFile>, String> {
+pub fn list(root: &Path, kind: &str) -> BackendResult<Vec<CssFile>> {
     let dir = css_dir(root, kind)?;
-    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let entries = fs::read_dir(&dir).map_err(|error| error.to_string())?;
+    fs::create_dir_all(&dir).map_err(|error| BackendError::storage(error.to_string()))?;
+    let entries = fs::read_dir(&dir).map_err(|error| BackendError::storage(error.to_string()))?;
     let mut files: Vec<CssFile> = entries
         .flatten()
         .filter_map(|entry| {
@@ -76,8 +78,9 @@ pub fn list(root: &Path, kind: &str) -> Result<Vec<CssFile>, String> {
     Ok(files)
 }
 
-pub fn open_folder(root: &Path, kind: &str) -> Result<(), String> {
+pub fn open_folder(root: &Path, kind: &str) -> BackendResult<()> {
     let dir = css_dir(root, kind)?;
-    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    open::that(&dir).map_err(|error| format!("Could not open folder: {error}"))
+    fs::create_dir_all(&dir).map_err(|error| BackendError::storage(error.to_string()))?;
+    open::that(&dir)
+        .map_err(|error| BackendError::other(format!("Could not open folder: {error}")))
 }

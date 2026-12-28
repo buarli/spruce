@@ -1,0 +1,13 @@
+mod bars;
+mod detail;
+mod drawer;
+mod home;
+mod library;
+mod login;
+mod menus;
+mod navigation;
+mod player;
+mod queue;
+mod rows;
+mod search;
+mod shell;

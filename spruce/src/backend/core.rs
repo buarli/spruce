@@ -14,12 +14,12 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::css::{self, CssFile};
+use super::error::{BackendError, BackendResult};
 use super::local::{LocalPlayer, LocalStatus};
 use super::models::*;
 use super::write_atomic;
 
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
-pub const RATE_LIMIT_PREFIX: &str = "Spotify is rate limiting requests";
 /// Synthetic playback context used for the Liked Songs collection, which
 /// Spotify's playback endpoint does not accept as a `context_uri`.
 pub const LIKED_CONTEXT: &str = "spruce:liked";
@@ -103,7 +103,7 @@ impl Backend {
         self.local.status()
     }
 
-    pub fn set_client_id(&self, id: &str) -> Result<(), String> {
+    pub fn set_client_id(&self, id: &str) -> BackendResult<()> {
         let trimmed = id.trim();
         let client_id = if trimmed.is_empty() {
             Value::Null
@@ -111,14 +111,14 @@ impl Backend {
             Value::String(trimmed.to_string())
         };
         let encoded = serde_json::to_string_pretty(&json!({ "client_id": client_id }))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| BackendError::storage(error.to_string()))?;
         write_atomic(&config_path(&self.config_dir), &encoded, true)
     }
 
-    pub fn set_soloist_key(&self, key: &str) -> Result<(), String> {
+    pub fn set_soloist_key(&self, key: &str) -> BackendResult<()> {
         let trimmed = key.trim();
         if trimmed.is_empty() {
-            return Err("Paste your Spotify Soloist key first.".to_string());
+            return Err(BackendError::invalid_input("Paste your Spotify Soloist key first."));
         }
         write_atomic(&self.config_dir.join("soloist-key"), trimmed, true)?;
         self.local.restart();
@@ -138,15 +138,17 @@ impl Backend {
         }
     }
 
-    pub fn login(&self) -> Result<(), String> {
+    pub fn login(&self) -> BackendResult<()> {
         let Some(client_id) = effective_client_id(&self.config_dir) else {
-            return Err("Enter your Spotify Client ID first.".to_string());
+            return Err(BackendError::config("Enter your Spotify Client ID first."));
         };
         let verifier = random_string(96);
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let csrf = random_string(32);
         let listener = TcpListener::bind("127.0.0.1:8989").map_err(|error| {
-            format!("Could not open sign-in port 8989: {error}. Close any other sign-in in progress and try again.")
+            BackendError::auth(format!(
+                "Could not open sign-in port 8989: {error}. Close any other sign-in in progress and try again."
+            ))
         })?;
         let mut auth_url = Url::parse("https://accounts.spotify.com/authorize").unwrap();
         auth_url
@@ -159,10 +161,10 @@ impl Backend {
             .append_pair("code_challenge", &challenge)
             .append_pair("state", &csrf);
         if let Err(error) = open::that(auth_url.as_str()) {
-            return Err(format!(
+            return Err(BackendError::auth(format!(
                 "Could not open your browser: {error}. Open this URL manually: {}",
                 auth_url.as_str()
-            ));
+            )));
         }
         let code = wait_for_code(listener, &csrf)?;
         let response = self
@@ -176,15 +178,15 @@ impl Backend {
                 ("code_verifier", verifier.as_str()),
             ])
             .send()
-            .map_err(|error| format!("Could not reach Spotify: {error}"))?;
+            .map_err(|error| BackendError::network(format!("Could not reach Spotify: {error}")))?;
         let status = response.status();
         let text = response.text().unwrap_or_default();
         if !status.is_success() {
-            return Err(format!(
+            return Err(BackendError::auth(format!(
                 "Spotify rejected the sign-in ({}): {}",
                 status.as_u16(),
                 spotify_error_message(&text)
-            ));
+            )));
         }
         let token = parse_token_response(&text, None)?;
         persist_token(&self.config_dir, &token)?;
@@ -195,7 +197,7 @@ impl Backend {
         Ok(())
     }
 
-    pub fn logout(&self) -> Result<(), String> {
+    pub fn logout(&self) -> BackendResult<()> {
         if let Ok(mut guard) = self.token.lock() {
             *guard = None;
         }
@@ -218,12 +220,12 @@ impl Backend {
         Ok(())
     }
 
-    fn refresh_token(&self, current: &Token) -> Result<Token, String> {
+    fn refresh_token(&self, current: &Token) -> BackendResult<Token> {
         let Some(refresh) = current.refresh_token.as_deref().filter(|value| !value.is_empty()) else {
-            return Err("Your session expired. Sign in again.".to_string());
+            return Err(BackendError::auth("Your session expired. Sign in again."));
         };
         let Some(client_id) = effective_client_id(&self.config_dir) else {
-            return Err("Set a Spotify Client ID first.".to_string());
+            return Err(BackendError::config("Set a Spotify Client ID first."));
         };
         let response = self
             .http
@@ -234,25 +236,30 @@ impl Backend {
                 ("client_id", client_id.as_str()),
             ])
             .send()
-            .map_err(|error| format!("Could not refresh sign-in: {error}"))?;
+            .map_err(|error| BackendError::network(format!("Could not refresh sign-in: {error}")))?;
         let status = response.status();
         let text = response.text().unwrap_or_default();
         if !status.is_success() {
-            return Err(format!(
+            return Err(BackendError::auth(format!(
                 "Session refresh failed ({}): {}",
                 status.as_u16(),
                 spotify_error_message(&text)
-            ));
+            )));
         }
         let token = parse_token_response(&text, Some(current))?;
         persist_token(&self.config_dir, &token)?;
         Ok(token)
     }
 
-    fn access_token(&self, force: bool) -> Result<String, String> {
+    fn access_token(&self, force: bool) -> BackendResult<String> {
         let current = {
-            let guard = self.token.lock().map_err(|_| "Session lock failed.".to_string())?;
-            guard.clone().ok_or_else(|| "Not signed in.".to_string())?
+            let guard = self
+                .token
+                .lock()
+                .map_err(|_| BackendError::auth("Session lock failed."))?;
+            guard
+                .clone()
+                .ok_or_else(|| BackendError::auth("Not signed in."))?
         };
         if !force && current.expires_at > now_secs() + 45 {
             return Ok(current.access_token);
@@ -262,10 +269,15 @@ impl Backend {
         let _refresh_guard = self
             .refresh_lock
             .lock()
-            .map_err(|_| "Session lock failed.".to_string())?;
+            .map_err(|_| BackendError::auth("Session lock failed."))?;
         let latest = {
-            let guard = self.token.lock().map_err(|_| "Session lock failed.".to_string())?;
-            guard.clone().ok_or_else(|| "Not signed in.".to_string())?
+            let guard = self
+                .token
+                .lock()
+                .map_err(|_| BackendError::auth("Session lock failed."))?;
+            guard
+                .clone()
+                .ok_or_else(|| BackendError::auth("Not signed in."))?
         };
         if latest.access_token != current.access_token
             || (!force && latest.expires_at > now_secs() + 45)
@@ -274,24 +286,24 @@ impl Backend {
         }
         let refreshed = self.refresh_token(&latest)?;
         let access = refreshed.access_token.clone();
-        let mut guard = self.token.lock().map_err(|_| "Session lock failed.".to_string())?;
+        let mut guard = self
+            .token
+            .lock()
+            .map_err(|_| BackendError::auth("Session lock failed."))?;
         *guard = Some(refreshed);
         Ok(access)
     }
 
-    pub fn api(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    pub fn api(&self, method: &str, path: &str, body: Option<&Value>) -> BackendResult<Value> {
         let path = path.trim();
         if !path.starts_with('/') {
-            return Err("API path must start with /.".to_string());
+            return Err(BackendError::invalid_input("API path must start with /."));
         }
         if let Some(remaining) = self.rate_limit_remaining() {
-            return Err(format!(
-                "{RATE_LIMIT_PREFIX} — retrying in {}s.",
-                remaining.as_secs().max(1)
-            ));
+            return Err(BackendError::rate_limited(remaining.as_secs().max(1)));
         }
         let method = reqwest::Method::from_bytes(method.trim().to_uppercase().as_bytes())
-            .map_err(|_| "Invalid HTTP method.".to_string())?;
+            .map_err(|_| BackendError::invalid_input("Invalid HTTP method."))?;
         let url = format!("https://api.spotify.com/v1{path}");
         let mut token = self.access_token(false)?;
         let mut transient_retries = 0u32;
@@ -306,7 +318,7 @@ impl Backend {
                         std::thread::sleep(delay);
                         continue;
                     }
-                    return Err(format!("Network error: {error}"));
+                    return Err(BackendError::network(format!("Network error: {error}")));
                 }
             };
             let status = response.status();
@@ -326,7 +338,7 @@ impl Backend {
         }
     }
 
-    fn handle_api_response(&self, response: reqwest::blocking::Response) -> Result<Value, String> {
+    fn handle_api_response(&self, response: reqwest::blocking::Response) -> BackendResult<Value> {
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(self.note_rate_limit(response));
         }
@@ -340,7 +352,7 @@ impl Backend {
         (until > now).then(|| until - now)
     }
 
-    fn note_rate_limit(&self, response: reqwest::blocking::Response) -> String {
+    fn note_rate_limit(&self, response: reqwest::blocking::Response) -> BackendError {
         let secs = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
@@ -352,7 +364,7 @@ impl Backend {
         if let Ok(mut guard) = self.rate_limit_until.lock() {
             *guard = Some(Instant::now() + Duration::from_secs(secs));
         }
-        format!("{RATE_LIMIT_PREFIX} — retrying in {secs}s.")
+        BackendError::rate_limited(secs)
     }
 
     fn send_request(
@@ -376,11 +388,11 @@ impl Backend {
         request.send()
     }
 
-    pub fn profile(&self) -> Result<Profile, String> {
+    pub fn profile(&self) -> BackendResult<Profile> {
         self.api("GET", "/me", None).map(|value| parse_profile(&value))
     }
 
-    pub fn playlists(&self) -> Result<Vec<Playlist>, String> {
+    pub fn playlists(&self) -> BackendResult<Vec<Playlist>> {
         let value = self.api(
             "GET",
             "/me/playlists?limit=50&fields=items(id,name,uri,owner(display_name),images,items(total))",
@@ -393,7 +405,7 @@ impl Backend {
             .unwrap_or_default())
     }
 
-    pub fn recently_played(&self) -> Result<Vec<Track>, String> {
+    pub fn recently_played(&self) -> BackendResult<Vec<Track>> {
         // Fetch extra entries, deduplicate repeats, then keep the 12 most
         // recent unique tracks.
         let value = self.api("GET", "/me/player/recently-played?limit=50", None)?;
@@ -410,11 +422,11 @@ impl Backend {
         Ok(dedupe_tracks(tracks, Some(12)))
     }
 
-    pub fn playback(&self) -> Result<Option<Playback>, String> {
+    pub fn playback(&self) -> BackendResult<Option<Playback>> {
         Ok(parse_playback(&self.api("GET", "/me/player", None)?))
     }
 
-    pub fn devices(&self) -> Result<Vec<Device>, String> {
+    pub fn devices(&self) -> BackendResult<Vec<Device>> {
         let value = self.api("GET", "/me/player/devices", None)?;
         Ok(value
             .get("devices")
@@ -423,15 +435,15 @@ impl Backend {
             .unwrap_or_default())
     }
 
-    pub fn queue(&self) -> Result<QueueData, String> {
+    pub fn queue(&self) -> BackendResult<QueueData> {
         let value = self.api("GET", "/me/player/queue", None)?;
         Ok(parse_queue(&value))
     }
 
-    pub fn add_to_queue(&self, uri: &str) -> Result<(), String> {
+    pub fn add_to_queue(&self, uri: &str) -> BackendResult<()> {
         let uri = uri.trim();
         if uri.is_empty() {
-            return Err("This track cannot be queued.".to_string());
+            return Err(BackendError::invalid_input("This track cannot be queued."));
         }
         self.api(
             "POST",
@@ -441,7 +453,7 @@ impl Backend {
         .map(|_| ())
     }
 
-    pub fn fetch_home(&self) -> Result<HomeData, String> {
+    pub fn fetch_home(&self) -> BackendResult<HomeData> {
         std::thread::scope(|scope| {
             let profile = scope.spawn(|| self.profile());
             let playlists = scope.spawn(|| self.playlists().unwrap_or_default());
@@ -450,7 +462,7 @@ impl Backend {
             let favourites = scope.spawn(|| self.favourite_artists().unwrap_or_default());
             let profile = profile
                 .join()
-                .map_err(|_| "Could not load your Spotify profile.".to_string())??;
+                .map_err(|_| BackendError::other("Could not load your Spotify profile."))??;
             let playlists = playlists.join().unwrap_or_default();
             let recently_played = recently_played.join().unwrap_or_default();
             let playback = playback.join().unwrap_or(None);
@@ -471,7 +483,7 @@ impl Backend {
     /// Finds artists the listener follows or listens to most. New logins
     /// grant `user-follow-read`/`user-top-read`; older sessions without those
     /// scopes fall back to artists ranked from liked songs and saved albums.
-    pub fn favourite_artists(&self) -> Result<Vec<Artist>, String> {
+    pub fn favourite_artists(&self) -> BackendResult<Vec<Artist>> {
         if let Ok(value) = self.api("GET", "/me/following?type=artist&limit=50", None) {
             let artists = value
                 .pointer("/artists/items")
@@ -690,7 +702,7 @@ impl Backend {
         recommended
     }
 
-    pub fn search(&self, query: &str) -> Result<SearchResults, String> {
+    pub fn search(&self, query: &str) -> BackendResult<SearchResults> {
         let encoded = encode_component(query.trim());
         let value = self.api(
             "GET",
@@ -711,7 +723,7 @@ impl Backend {
         let _ = fs::remove_file(disk_path);
     }
 
-    pub fn detail(&self, kind: &str, id: Option<&str>) -> Result<DetailData, String> {
+    pub fn detail(&self, kind: &str, id: Option<&str>) -> BackendResult<DetailData> {
         let key = format!("{kind}:{}", id.unwrap_or(""));
         if let Ok(details) = self.details.lock() {
             if let Some(detail) = details.get(&key) {
@@ -737,7 +749,7 @@ impl Backend {
         Ok(detail)
     }
 
-    fn fetch_detail(&self, kind: &str, id: Option<&str>) -> Result<DetailData, String> {
+    fn fetch_detail(&self, kind: &str, id: Option<&str>) -> BackendResult<DetailData> {
         match kind {
             "liked" => {
                 let value = self.api("GET", "/me/tracks?limit=50", None)?;
@@ -758,9 +770,9 @@ impl Backend {
                 })
             }
             "playlist" => {
-                let Some(id) = id else { return Err("Missing playlist id.".to_string()) };
+                let Some(id) = id else { return Err(BackendError::invalid_input("Missing playlist id.")) };
                 let value = self.api("GET", &format!("/playlists/{}", encode_component(id)), None)?;
-                let playlist = parse_playlist(&value).ok_or_else(|| "Playlist not found.".to_string())?;
+                let playlist = parse_playlist(&value).ok_or_else(|| BackendError::not_found("Playlist not found."))?;
                 let tracks: Vec<Track> = value
                     .pointer("/tracks/items")
                     .or_else(|| value.pointer("/items/items"))
@@ -793,7 +805,7 @@ impl Backend {
                 })
             }
             "album" => {
-                let Some(id) = id else { return Err("Missing album id.".to_string()) };
+                let Some(id) = id else { return Err(BackendError::invalid_input("Missing album id.")) };
                 let value = self.api("GET", &format!("/albums/{}", encode_component(id)), None)?;
                 let album = parse_album(&value);
                 let mut tracks: Vec<Track> = value
@@ -829,7 +841,7 @@ impl Backend {
                 })
             }
             "artist" => {
-                let Some(id) = id else { return Err("Missing artist id.".to_string()) };
+                let Some(id) = id else { return Err(BackendError::invalid_input("Missing artist id.")) };
                 let value = self.api("GET", &format!("/artists/{}", encode_component(id)), None)?;
                 let artist = parse_artist(&value);
                 let top = self
@@ -887,7 +899,7 @@ impl Backend {
                     tracks,
                 })
             }
-            _ => Err("Unknown detail view.".to_string()),
+            _ => Err(BackendError::not_found("Unknown detail view.")),
         }
     }
 
@@ -902,7 +914,7 @@ impl Backend {
         preferred_device: Option<&str>,
         active_device: Option<&str>,
         body: Value,
-    ) -> Result<(), String> {
+    ) -> BackendResult<()> {
         let _transport = self.lock_transport();
         self.play_unlocked(preferred_device, active_device, body)
     }
@@ -912,7 +924,7 @@ impl Backend {
         preferred_device: Option<&str>,
         active_device: Option<&str>,
         body: Value,
-    ) -> Result<(), String> {
+    ) -> BackendResult<()> {
         let local = self.local.status();
         let selected = preferred_device
             .filter(|id| !id.is_empty())
@@ -929,7 +941,7 @@ impl Backend {
             Ok(_) => return Ok(()),
             Err(error) => error,
         };
-        if first_error.contains("Restriction violated") {
+        if first_error.is_restriction_violated() {
             if let Ok(Some(playback)) = self.playback() {
                 if playback.is_playing {
                     let current_uri = playback
@@ -955,7 +967,7 @@ impl Backend {
                 }
             }
         }
-        if !is_retryable_play_error(&first_error) {
+        if !first_error.is_retryable_play() {
             return Err(first_error);
         }
 
@@ -1001,8 +1013,8 @@ impl Backend {
                 }
                 match self.api("PUT", &play_path(Some(&candidate)), Some(&body)) {
                     Ok(_) => return Ok(()),
-                    Err(error) if is_retryable_play_error(&error) => {
-                        let restricted = error.contains("Restriction violated");
+                    Err(error) if error.is_retryable_play() => {
+                        let restricted = error.is_restriction_violated();
                         last_error = error;
                         // A restriction that survives a device wake-up is
                         // usually about the item itself; don't hammer Spotify.
@@ -1010,7 +1022,7 @@ impl Backend {
                             break;
                         }
                     }
-                    Err(error) if error.contains("rate limiting") => return Err(error),
+                    Err(error) if error.is_rate_limited() => return Err(error),
                     Err(error) => {
                         last_error = error;
                         break;
@@ -1021,7 +1033,7 @@ impl Backend {
         Err(last_error)
     }
 
-    pub fn pause(&self, device_id: Option<&str>) -> Result<(), String> {
+    pub fn pause(&self, device_id: Option<&str>) -> BackendResult<()> {
         let _transport = self.lock_transport();
         let path = match device_id.filter(|id| !id.is_empty()) {
             Some(id) => format!("/me/player/pause?device_id={}", encode_component(id)),
@@ -1029,7 +1041,7 @@ impl Backend {
         };
         match self.api("PUT", &path, None) {
             Ok(_) => Ok(()),
-            Err(error) if error.contains("Restriction violated") => {
+            Err(error) if error.is_restriction_violated() => {
                 match self.playback() {
                     Ok(Some(playback)) if !playback.is_playing => Ok(()),
                     _ => Err(error),
@@ -1039,11 +1051,11 @@ impl Backend {
         }
     }
 
-    pub fn next(&self, context_hint: Option<&str>) -> Result<(), String> {
+    pub fn next(&self, context_hint: Option<&str>) -> BackendResult<()> {
         let _transport = self.lock_transport();
         match self.api("POST", "/me/player/next", None) {
             Ok(_) => Ok(()),
-            Err(error) if error.contains("Restriction violated") => {
+            Err(error) if error.is_restriction_violated() => {
                 let queue_empty = match self.queue() {
                     Ok(queue) => queue.queue.is_empty(),
                     Err(_) => false,
@@ -1068,7 +1080,7 @@ impl Backend {
         context_hint: Option<&str>,
         current_uri_hint: Option<&str>,
         repeat_context_hint: bool,
-    ) -> Result<bool, String> {
+    ) -> BackendResult<bool> {
         let _transport = self.lock_transport();
         self.play_next_in_context(context_hint, current_uri_hint, repeat_context_hint)
     }
@@ -1078,7 +1090,7 @@ impl Backend {
         context_hint: Option<&str>,
         current_uri_hint: Option<&str>,
         repeat_context_hint: bool,
-    ) -> Result<bool, String> {
+    ) -> BackendResult<bool> {
         if let Ok(queue) = self.queue() {
             if !queue.queue.is_empty() {
                 // Spotify does have an upcoming queue (for example a track the
@@ -1140,7 +1152,7 @@ impl Backend {
         Ok(true)
     }
 
-    fn context_track_uris(&self, context_uri: &str) -> Result<Vec<String>, String> {
+    fn context_track_uris(&self, context_uri: &str) -> BackendResult<Vec<String>> {
         if context_uri == LIKED_CONTEXT
             || is_collection_context(context_uri)
             || context_uri == "spotify:collection"
@@ -1272,7 +1284,7 @@ impl Backend {
         id: &str,
         uris: &mut Vec<String>,
         offset: &mut u32,
-    ) -> Result<(), String> {
+    ) -> BackendResult<()> {
         loop {
             let value = self.api(
                 "GET",
@@ -1325,17 +1337,17 @@ impl Backend {
         Ok(())
     }
 
-    pub fn previous(&self) -> Result<(), String> {
+    pub fn previous(&self) -> BackendResult<()> {
         let _transport = self.lock_transport();
         match self.api("POST", "/me/player/previous", None) {
             Ok(_) => Ok(()),
-            Err(error) if error.contains("Restriction violated") => {
+            Err(error) if error.is_restriction_violated() => {
                 // Spotify returns 403 Restriction violated when there is no
                 // previous item; restarting the current track is the expected
                 // player behaviour in that case.
                 match self.api("PUT", "/me/player/seek?position_ms=0", None) {
                     Ok(_) => Ok(()),
-                    Err(seek_error) if seek_error.contains("Restriction violated") => Ok(()),
+                    Err(seek_error) if seek_error.is_restriction_violated() => Ok(()),
                     Err(seek_error) => Err(seek_error),
                 }
             }
@@ -1343,27 +1355,27 @@ impl Backend {
         }
     }
 
-    pub fn shuffle(&self, state: bool) -> Result<(), String> {
+    pub fn shuffle(&self, state: bool) -> BackendResult<()> {
         let _transport = self.lock_transport();
         self.api("PUT", &format!("/me/player/shuffle?state={state}"), None).map(|_| ())
     }
 
-    pub fn repeat(&self, state: &str) -> Result<(), String> {
+    pub fn repeat(&self, state: &str) -> BackendResult<()> {
         let _transport = self.lock_transport();
         self.api("PUT", &format!("/me/player/repeat?state={}", encode_component(state)), None).map(|_| ())
     }
 
-    pub fn seek(&self, position_ms: u64) -> Result<(), String> {
+    pub fn seek(&self, position_ms: u64) -> BackendResult<()> {
         let _transport = self.lock_transport();
         self.api("PUT", &format!("/me/player/seek?position_ms={position_ms}"), None).map(|_| ())
     }
 
-    pub fn set_volume(&self, volume: u32) -> Result<(), String> {
+    pub fn set_volume(&self, volume: u32) -> BackendResult<()> {
         let _transport = self.lock_transport();
         self.api("PUT", &format!("/me/player/volume?volume_percent={}", volume.min(100)), None).map(|_| ())
     }
 
-    pub fn transfer(&self, device_id: &str) -> Result<(), String> {
+    pub fn transfer(&self, device_id: &str) -> BackendResult<()> {
         self.api(
             "PUT",
             "/me/player",
@@ -1372,11 +1384,11 @@ impl Backend {
         .map(|_| ())
     }
 
-    pub fn list_css(&self, kind: &str) -> Result<Vec<CssFile>, String> {
+    pub fn list_css(&self, kind: &str) -> BackendResult<Vec<CssFile>> {
         css::list(&self.config_dir, kind)
     }
 
-    pub fn open_css_folder(&self, kind: &str) -> Result<(), String> {
+    pub fn open_css_folder(&self, kind: &str) -> BackendResult<()> {
         css::open_folder(&self.config_dir, kind)
     }
 }
@@ -1407,8 +1419,9 @@ fn load_token(root: &Path) -> Option<Token> {
     serde_json::from_str(&fs::read_to_string(token_path(root)).ok()?).ok()
 }
 
-fn persist_token(root: &Path, token: &Token) -> Result<(), String> {
-    let encoded = serde_json::to_string_pretty(token).map_err(|error| error.to_string())?;
+fn persist_token(root: &Path, token: &Token) -> BackendResult<()> {
+    let encoded = serde_json::to_string_pretty(token)
+        .map_err(|error| BackendError::storage(error.to_string()))?;
     write_atomic(&token_path(root), &encoded, true)
 }
 
@@ -1455,8 +1468,9 @@ fn spotify_error_message(text: &str) -> String {
     }
 }
 
-fn parse_token_response(text: &str, previous: Option<&Token>) -> Result<Token, String> {
-    let parsed: TokenResponse = serde_json::from_str(text).map_err(|error| format!("Bad token response: {error}"))?;
+fn parse_token_response(text: &str, previous: Option<&Token>) -> BackendResult<Token> {
+    let parsed: TokenResponse = serde_json::from_str(text)
+        .map_err(|error| BackendError::auth(format!("Bad token response: {error}")))?;
     Ok(Token {
         access_token: parsed.access_token,
         refresh_token: parsed
@@ -1481,12 +1495,6 @@ fn next_uri_in_list(uris: &[String], current_uri: &str, repeat_context: bool) ->
     }
 }
 
-fn is_retryable_play_error(error: &str) -> bool {
-    error.contains("No active device")
-        || error.contains("Device not found")
-        || error.contains("Restriction violated")
-}
-
 fn is_transient_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 500 | 502 | 503 | 504)
 }
@@ -1500,7 +1508,7 @@ fn retry_delay(retry_index: u32) -> Duration {
     Duration::from_millis(RETRY_BASE_DELAY_MS * factor)
 }
 
-fn interpret_response(response: reqwest::blocking::Response) -> Result<Value, String> {
+fn interpret_response(response: reqwest::blocking::Response) -> BackendResult<Value> {
     let status = response.status();
     let text = response.text().unwrap_or_default();
     if status.is_success() {
@@ -1509,10 +1517,9 @@ fn interpret_response(response: reqwest::blocking::Response) -> Result<Value, St
         }
         return Ok(serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text)));
     }
-    Err(format!(
-        "Spotify API error ({}): {}",
+    Err(BackendError::api(
         status.as_u16(),
-        spotify_error_message(&text)
+        spotify_error_message(&text),
     ))
 }
 
@@ -1553,17 +1560,19 @@ fn callback_page(title: &str, message: &str) -> String {
     )
 }
 
-fn reject_callback(stream: &mut TcpStream, status: &str, title: &str, message: &str, error: String) -> Result<String, String> {
+fn reject_callback(stream: &mut TcpStream, status: &str, title: &str, message: &str, error: String) -> BackendResult<String> {
     respond(stream, status, &callback_page(title, message));
-    Err(error)
+    Err(BackendError::auth(error))
 }
 
-fn wait_for_code(listener: TcpListener, expected_state: &str) -> Result<String, String> {
+fn wait_for_code(listener: TcpListener, expected_state: &str) -> BackendResult<String> {
     let deadline = Instant::now() + Duration::from_secs(180);
-    listener.set_nonblocking(true).map_err(|error| error.to_string())?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| BackendError::auth(error.to_string()))?;
     loop {
         if Instant::now() >= deadline {
-            return Err("Sign-in timed out. Please try again.".to_string());
+            return Err(BackendError::auth("Sign-in timed out. Please try again."));
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -1619,7 +1628,7 @@ fn wait_for_code(listener: TcpListener, expected_state: &str) -> Result<String, 
             Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(40));
             }
-            Err(error) => return Err(format!("Sign-in listener failed: {error}")),
+            Err(error) => return Err(BackendError::auth(format!("Sign-in listener failed: {error}"))),
         }
     }
 }
