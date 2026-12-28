@@ -33,8 +33,10 @@ struct Toast {
     at: Instant,
 }
 
-const VOLUME_SEND_INTERVAL: Duration = Duration::from_millis(100);
-const SEEK_SEND_INTERVAL: Duration = Duration::from_millis(100);
+const VOLUME_SEND_INTERVAL: Duration = Duration::from_millis(250);
+const SEEK_SEND_INTERVAL: Duration = Duration::from_millis(250);
+const PLAYBACK_POLL_SECS: u64 = 10;
+const RATE_LIMIT_POLL_SECS: u64 = 30;
 
 #[derive(Clone, Copy)]
 struct VolumeDrag {
@@ -112,6 +114,7 @@ pub struct SpruceApp {
     toast_seq: u64,
     last_tick: Instant,
     last_playback_poll: Instant,
+    playback_poll_interval_secs: u64,
     pairing_notice_shown: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -246,7 +249,8 @@ impl SpruceApp {
             toast: None,
             toast_seq: 0,
             last_tick: Instant::now(),
-            last_playback_poll: Instant::now() - Duration::from_secs(10),
+            last_playback_poll: Instant::now() - Duration::from_secs(60),
+            playback_poll_interval_secs: PLAYBACK_POLL_SECS,
             pairing_notice_shown: false,
             _subscriptions: vec![subscription, login_subscription, key_subscription],
         };
@@ -384,7 +388,8 @@ impl SpruceApp {
 
         if self.auth_logged_in
             && !self.playback_polling
-            && now.duration_since(self.last_playback_poll) >= Duration::from_secs(5)
+            && now.duration_since(self.last_playback_poll)
+                >= Duration::from_secs(self.playback_poll_interval_secs)
         {
             self.request_playback(cx);
         }
@@ -395,8 +400,19 @@ impl SpruceApp {
     }
 
     fn set_toast(&mut self, message: impl Into<String>, error: bool) {
+        let message = message.into();
+        if error && message.contains("rate limiting") {
+            if let Some(toast) = &self.toast {
+                if toast.error
+                    && toast.message.contains("rate limiting")
+                    && Instant::now().duration_since(toast.at) < Duration::from_secs(6)
+                {
+                    return;
+                }
+            }
+        }
         self.toast = Some(Toast {
-            message: message.into(),
+            message,
             error,
             at: Instant::now(),
         });
@@ -486,7 +502,7 @@ impl SpruceApp {
                         this.history = vec![View::Home];
                         this.history_index = 0;
                         this.refresh_home(cx);
-                        this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                        this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                     }
                     Err(error) => {
                         this.auth_error = Some(error.clone());
@@ -623,15 +639,22 @@ impl SpruceApp {
                 this.playback_polling = false;
                 match result {
                     Ok(Some(playback)) => {
+                        this.playback_poll_interval_secs = PLAYBACK_POLL_SECS;
                         this.apply_playback(playback, cx);
                     }
                     Ok(None) => {
+                        this.playback_poll_interval_secs = PLAYBACK_POLL_SECS;
                         if this.playback.is_some() {
                             this.playback = None;
                             cx.notify();
                         }
                     }
-                    Err(_) => {}
+                    Err(error) if error.contains("rate limiting") => {
+                        this.playback_poll_interval_secs = RATE_LIMIT_POLL_SECS;
+                    }
+                    Err(_) => {
+                        this.playback_poll_interval_secs = PLAYBACK_POLL_SECS;
+                    }
                 }
             },
         );
@@ -860,7 +883,7 @@ impl SpruceApp {
                 if let Err(error) = result {
                     this.set_toast(error, true);
                 }
-                this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                 this.request_playback(cx);
             },
         );
@@ -954,7 +977,7 @@ impl SpruceApp {
                     if let Err(error) = result {
                         this.set_toast(error, true);
                     }
-                    this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                    this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                     cx.notify();
                 },
             );
@@ -971,7 +994,7 @@ impl SpruceApp {
                     if let Err(error) = result {
                         this.set_toast(error, true);
                     }
-                    this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                    this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                     this.request_playback(cx);
                 },
             );
@@ -990,7 +1013,7 @@ impl SpruceApp {
                 if let Err(error) = result {
                     this.set_toast(error, true);
                 }
-                this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                 this.request_playback(cx);
                 cx.notify();
             },
@@ -1295,7 +1318,7 @@ impl SpruceApp {
             move |this, result, cx| {
                 match result {
                     Ok(()) => {
-                        this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                        this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                         this.request_playback(cx);
                     }
                     Err(error) => this.set_toast(error, true),

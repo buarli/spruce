@@ -19,6 +19,7 @@ use super::models::*;
 use super::write_atomic;
 
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
+pub const RATE_LIMIT_PREFIX: &str = "Spotify is rate limiting requests";
 const SCOPES: &str = "user-read-private user-read-email user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private user-library-read user-read-recently-played streaming";
 
 #[derive(Clone, Debug, Serialize)]
@@ -46,6 +47,7 @@ pub struct Backend {
     pub http: reqwest::blocking::Client,
     token: Mutex<Option<Token>>,
     refresh_lock: Mutex<()>,
+    rate_limit_until: Mutex<Option<Instant>>,
     pub local: Arc<LocalPlayer>,
     cache_path: PathBuf,
     detail_dir: PathBuf,
@@ -76,6 +78,7 @@ impl Backend {
             http,
             token: Mutex::new(token),
             refresh_lock: Mutex::new(()),
+            rate_limit_until: Mutex::new(None),
             local,
             detail_dir,
             details: Mutex::new(HashMap::new()),
@@ -271,6 +274,12 @@ impl Backend {
         if !path.starts_with('/') {
             return Err("API path must start with /.".to_string());
         }
+        if let Some(remaining) = self.rate_limit_remaining() {
+            return Err(format!(
+                "{RATE_LIMIT_PREFIX} — retrying in {}s.",
+                remaining.as_secs().max(1)
+            ));
+        }
         let method = reqwest::Method::from_bytes(method.trim().to_uppercase().as_bytes())
             .map_err(|_| "Invalid HTTP method.".to_string())?;
         let url = format!("https://api.spotify.com/v1{path}");
@@ -279,9 +288,38 @@ impl Backend {
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             let token = self.access_token(true)?;
             let retry = self.send_request(&method, &url, body, &token)?;
-            return interpret_response(retry);
+            return self.handle_api_response(retry);
+        }
+        self.handle_api_response(response)
+    }
+
+    fn handle_api_response(&self, response: reqwest::blocking::Response) -> Result<Value, String> {
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(self.note_rate_limit(response));
         }
         interpret_response(response)
+    }
+
+    fn rate_limit_remaining(&self) -> Option<Duration> {
+        let guard = self.rate_limit_until.lock().ok()?;
+        let until = (*guard)?;
+        let now = Instant::now();
+        (until > now).then(|| until - now)
+    }
+
+    fn note_rate_limit(&self, response: reqwest::blocking::Response) -> String {
+        let secs = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .map(|secs| secs.ceil() as u64)
+            .unwrap_or(10)
+            .clamp(1, 120);
+        if let Ok(mut guard) = self.rate_limit_until.lock() {
+            *guard = Some(Instant::now() + Duration::from_secs(secs));
+        }
+        format!("{RATE_LIMIT_PREFIX} — retrying in {secs}s.")
     }
 
     fn send_request(
