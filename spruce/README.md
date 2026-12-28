@@ -19,6 +19,9 @@ local caching, CSS parsing and the Soloist local playback process.
   Spotify device, including the embedded **Spruce** local device. The progress
   and volume sliders support click-and-drag scrubbing with throttled API
   updates.
+- Queue songs with **+ Queue** on any track row; the **Queue** page shows the
+  currently playing track and upcoming songs, supports play-now on queued
+  tracks, and refreshes manually or when playback advances.
 - Real Spotify artwork for playlists, albums, artists, tracks and the current
   player, fetched through GPUI's HTTP client and cached; gradient tiles are used
   as fallback when artwork is missing or unavailable.
@@ -26,7 +29,9 @@ local caching, CSS parsing and the Soloist local playback process.
   position; playback progress is persisted while playing and when pausing or
   seeking. If Spotify auto-resumes the embedded local device on reconnect,
   Spruce pauses it again, and pressing Play wakes the device if needed and
-  resumes that track from the saved position.
+  resumes that track from the saved position. Cache writes run silently in the
+  background to avoid UI repaint stalls, and detail-page **Reload** bypasses
+  cached playlist/album data.
 - Animated GPUI interface with a slide-in **Themes & CSS** drawer.
 - Theme system:
   - `~/.config/spruce/themes/*.css` — full themes.

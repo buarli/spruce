@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::backend::{
     pick_image, Backend, CacheData, CssFile, DetailData, Device, Image, LocalStatus, Playback,
-    Playlist, Profile, SearchResults, Track,
+    Playlist, Profile, QueueData, SearchResults, Track,
 };
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::theme::Palette;
@@ -24,6 +24,7 @@ enum View {
     Home,
     Search,
     Library,
+    Queue,
     Detail { kind: String, id: String },
 }
 
@@ -79,6 +80,8 @@ pub struct SpruceApp {
     profile: Option<Profile>,
     playlists: Vec<Playlist>,
     recent: Vec<Track>,
+    queue: QueueData,
+    queue_loading: bool,
     playback: Option<Playback>,
     devices: Vec<Device>,
     search_results: SearchResults,
@@ -232,6 +235,8 @@ impl SpruceApp {
             profile,
             playlists,
             recent,
+            queue: QueueData::default(),
+            queue_loading: false,
             playback,
             devices: Vec::new(),
             search_results: SearchResults::default(),
@@ -257,7 +262,7 @@ impl SpruceApp {
             device_menu_open: false,
             volume,
             last_volume: if volume > 0 { volume } else { 60 },
-            muted: false,
+            muted: volume == 0,
             volume_drag: None,
             volume_in_flight: None,
             volume_queued: None,
@@ -335,6 +340,18 @@ impl SpruceApp {
                 done(this, result, cx);
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn spawn_bg_silent<T, F>(cx: &mut Context<Self>, work: F)
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let task = cx.background_spawn(async move { work() });
+        cx.spawn(async move |_this, _cx| {
+            let _ = task.await;
         })
         .detach();
     }
@@ -561,11 +578,7 @@ impl SpruceApp {
     fn save_cache(&self, cx: &mut Context<Self>) {
         let cache = self.cache_snapshot();
         let backend = self.backend.clone();
-        Self::spawn_bg(
-            cx,
-            move || backend.save_cache(&cache),
-            |_this, _result, _cx| {},
-        );
+        Self::spawn_bg_silent(cx, move || backend.save_cache(&cache));
     }
 
     fn start_login(&mut self, cx: &mut Context<Self>) {
@@ -634,6 +647,8 @@ impl SpruceApp {
                 this.recent.clear();
                 this.playback = None;
                 this.clear_playback_restored();
+                this.queue = QueueData::default();
+                this.queue_loading = false;
                 this.devices.clear();
                 this.search_results = SearchResults::default();
                 this.search_query = String::new();
@@ -760,6 +775,7 @@ impl SpruceApp {
                         this.playback_poll_interval_secs = PLAYBACK_POLL_SECS;
                         if this.playback.is_some() && !this.playback_restored {
                             this.playback = None;
+                            this.save_cache(cx);
                             cx.notify();
                         }
                     }
@@ -815,6 +831,8 @@ impl SpruceApp {
                         if volume > 0 {
                             self.last_volume = volume;
                             self.muted = false;
+                        } else {
+                            self.muted = true;
                         }
                     }
                 }
@@ -839,8 +857,11 @@ impl SpruceApp {
         if item_changed || state_changed || device_changed || volume_changed || progress_jumped {
             cx.notify();
         }
-        if item_changed || state_changed {
+        if item_changed || state_changed || progress_jumped || device_changed || volume_changed {
             self.save_cache(cx);
+        }
+        if item_changed && self.view == View::Queue {
+            self.refresh_queue(cx);
         }
     }
 
@@ -891,6 +912,8 @@ impl SpruceApp {
         self.device_menu_open = false;
         if let View::Detail { kind, id } = self.current_view() {
             self.load_detail(kind, id, cx);
+        } else if self.view == View::Queue {
+            self.refresh_queue(cx);
         }
         cx.notify();
     }
@@ -905,8 +928,11 @@ impl SpruceApp {
         }
         self.history_index -= 1;
         self.view = self.history[self.history_index].clone();
+        self.device_menu_open = false;
         if let View::Detail { kind, id } = self.current_view() {
             self.load_detail(kind, id, cx);
+        } else if self.view == View::Queue {
+            self.refresh_queue(cx);
         }
         cx.notify();
     }
@@ -917,8 +943,11 @@ impl SpruceApp {
         }
         self.history_index += 1;
         self.view = self.history[self.history_index].clone();
+        self.device_menu_open = false;
         if let View::Detail { kind, id } = self.current_view() {
             self.load_detail(kind, id, cx);
+        } else if self.view == View::Queue {
+            self.refresh_queue(cx);
         }
         cx.notify();
     }
@@ -1072,6 +1101,54 @@ impl SpruceApp {
         }
         let first = self.recent.first().cloned();
         self.play_body(json!({ "uris": uris }), first, cx);
+    }
+
+    fn queue_track(&mut self, track: Track, cx: &mut Context<Self>) {
+        if track.uri.is_empty() {
+            self.set_toast("This track cannot be queued.", true);
+            cx.notify();
+            return;
+        }
+        let uri = track.uri.clone();
+        let name = track.name.clone();
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.add_to_queue(&uri),
+            move |this, result, cx| {
+                match result {
+                    Ok(()) => {
+                        this.set_toast(format!("Queued “{name}”"), false);
+                        if this.view == View::Queue {
+                            this.refresh_queue(cx);
+                        }
+                    }
+                    Err(error) => this.set_toast(error, true),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn refresh_queue(&mut self, cx: &mut Context<Self>) {
+        if self.queue_loading || !self.auth_logged_in {
+            return;
+        }
+        self.queue_loading = true;
+        cx.notify();
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.queue(),
+            |this, result, cx| {
+                this.queue_loading = false;
+                match result {
+                    Ok(queue) => this.queue = queue,
+                    Err(error) => this.set_toast(error, true),
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
@@ -1969,6 +2046,16 @@ impl SpruceApp {
             &self.view,
             View::Detail { kind, .. } if kind == "liked"
         );
+        let nav_queue = nav_item(
+            "nav-queue",
+            "Queue",
+            "≡",
+            self.view == View::Queue,
+            cx,
+            |this, cx| {
+                this.navigate(View::Queue, cx);
+            },
+        );
         let nav_liked = nav_item(
             "nav-liked",
             "Liked Songs",
@@ -2116,6 +2203,7 @@ impl SpruceApp {
             .child(nav_home)
             .child(nav_search)
             .child(nav_library)
+            .child(nav_queue)
             .child(nav_liked)
             .child(
                 div()
@@ -2215,7 +2303,8 @@ impl SpruceApp {
             .as_ref()
             .map(|profile| profile.name().to_string())
             .unwrap_or_else(|| "Spotify".to_string());
-        let refreshing = self.home_loading || self.search_loading || self.detail_loading;
+        let refreshing =
+            self.home_loading || self.search_loading || self.detail_loading || self.queue_loading;
 
         div()
             .h(px(64.))
@@ -2436,6 +2525,7 @@ impl SpruceApp {
                 .map(|pb| pb.is_playing)
                 .unwrap_or(false);
         let track_for_click = track.clone();
+        let queued_track = track.clone();
         let id = format!(
             "track-{}-{}-{}",
             track.id,
@@ -2520,6 +2610,35 @@ impl SpruceApp {
                     .text_size(px(11.))
                     .text_color(p.dim)
                     .child(format_duration(track.duration_ms)),
+            )
+            .child(
+                div()
+                    .id(format!(
+                        "queue-btn-{}-{}-{}",
+                        track.id,
+                        index.unwrap_or(usize::MAX),
+                        track.uri
+                    ))
+                    .h(px(26.))
+                    .px(px(9.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(p.radius_sm))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.outline)
+                    .hover(|style| style.bg(p.surface_hover).border_color(p.accent.opacity(0.6)))
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.secondary)
+                    .child("+ Queue")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.queue_track(queued_track.clone(), cx);
+                    })),
             )
             .into_any_element()
     }
@@ -2955,6 +3074,179 @@ impl SpruceApp {
         column.into_any_element()
     }
 
+    fn queue_row(&self, track: &Track, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let current = self
+            .playback
+            .as_ref()
+            .and_then(|pb| pb.item.as_ref())
+            .is_some_and(|item| item.id == track.id);
+        let track_for_click = track.clone();
+        div()
+            .id(format!("queue-track-{}-{}", track.id, track.uri))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .py(px(if p.compact { 5. } else { 9. }))
+            .rounded(px(p.radius_sm))
+            .bg(if current { p.surface } else { p.panel.opacity(0.0) })
+            .when(!current, |el| {
+                el.hover(|style| style.bg(p.surface_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.play_track(track_for_click.clone(), None, cx);
+                    }))
+            })
+            .child(track_cover(track, if p.compact { 32. } else { 40. }, p))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if current { p.accent } else { p.text })
+                            .text_ellipsis()
+                            .child(track.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.secondary)
+                            .text_ellipsis()
+                            .child(track.artist_line()),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(190.))
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .text_color(p.dim)
+                    .text_ellipsis()
+                    .child(
+                        track
+                            .album
+                            .as_ref()
+                            .map(|album| album.name.clone())
+                            .unwrap_or_default(),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(42.))
+                    .flex_none()
+                    .text_size(px(11.))
+                    .text_color(p.dim)
+                    .child(format_duration(track.duration_ms)),
+            )
+            .child(
+                div()
+                    .w(px(48.))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if current { p.accent } else { p.dim })
+                    .child(if current { "NOW" } else { "PLAY" }),
+            )
+            .into_any_element()
+    }
+
+    fn queue_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let currently = self.queue.currently_playing.clone();
+        let upcoming = self.queue.queue.clone();
+        let loading = self.queue_loading;
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .child("QUEUE"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(26.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Up next"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("queue-refresh")
+                    .h(px(34.))
+                    .px(px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(p.radius_sm))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.outline)
+                    .hover(|style| style.bg(p.surface_hover))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(p.secondary)
+                    .child(if loading { "Refreshing…" } else { "↻ Refresh" })
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_queue(cx))),
+            );
+        let empty = |message: &str| {
+            div()
+                .p(px(18.))
+                .rounded(px(p.radius))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.outline)
+                .text_size(px(12.5))
+                .text_color(p.secondary)
+                .child(message.to_string())
+                .into_any_element()
+        };
+        let mut content = div().flex().flex_col().gap(px(22.)).child(header);
+        if loading && currently.is_none() && upcoming.is_empty() {
+            content = content.child(self.loading_block("Loading queue…"));
+        } else {
+            let now_playing = match &currently {
+                Some(track) => self.queue_row(track, cx),
+                None => empty("Nothing is playing right now."),
+            };
+            let upcoming_rows: Vec<AnyElement> =
+                upcoming.iter().map(|track| self.queue_row(track, cx)).collect();
+            let up_next = if upcoming_rows.is_empty() {
+                empty("Queue is empty. Use “+ Queue” on any song.")
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .children(upcoming_rows)
+                    .into_any_element()
+            };
+            content = content
+                .child(self.section_title("Now playing"))
+                .child(now_playing)
+                .child(self.section_title(&format!("Up next · {}", upcoming.len())))
+                .child(up_next);
+        }
+        content.into_any_element()
+    }
+
     fn library_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette;
         let liked_card = div()
@@ -3088,6 +3380,8 @@ impl SpruceApp {
                         .child("Retry")
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let View::Detail { kind, id } = this.view.clone() {
+                                this.backend
+                                    .invalidate_detail(&kind, (!id.is_empty()).then_some(id.as_str()));
                                 this.detail_key = None;
                                 this.load_detail(kind, id, cx);
                             }
@@ -3174,6 +3468,10 @@ impl SpruceApp {
                                     .child("Reload")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let View::Detail { kind, id } = this.view.clone() {
+                                            this.backend.invalidate_detail(
+                                                &kind,
+                                                (!id.is_empty()).then_some(id.as_str()),
+                                            );
                                             this.detail_key = None;
                                             this.load_detail(kind, id, cx);
                                         }
@@ -3253,6 +3551,7 @@ impl SpruceApp {
             View::Home => self.home_view(cx),
             View::Search => self.search_view(cx),
             View::Library => self.library_view(cx),
+            View::Queue => self.queue_view(cx),
             View::Detail { .. } => self.detail_view(cx),
         };
         let p = self.palette;

@@ -387,6 +387,24 @@ impl Backend {
             .unwrap_or_default())
     }
 
+    pub fn queue(&self) -> Result<QueueData, String> {
+        let value = self.api("GET", "/me/player/queue", None)?;
+        Ok(parse_queue(&value))
+    }
+
+    pub fn add_to_queue(&self, uri: &str) -> Result<(), String> {
+        let uri = uri.trim();
+        if uri.is_empty() {
+            return Err("This track cannot be queued.".to_string());
+        }
+        self.api(
+            "POST",
+            &format!("/me/player/queue?uri={}", encode_component(uri)),
+            None,
+        )
+        .map(|_| ())
+    }
+
     pub fn fetch_home(&self) -> Result<HomeData, String> {
         std::thread::scope(|scope| {
             let profile = scope.spawn(|| self.profile());
@@ -413,6 +431,17 @@ impl Backend {
             None,
         )?;
         Ok(parse_search(&value))
+    }
+
+    pub fn invalidate_detail(&self, kind: &str, id: Option<&str>) {
+        let key = format!("{kind}:{}", id.unwrap_or(""));
+        if let Ok(mut details) = self.details.lock() {
+            details.remove(&key);
+        }
+        let disk_path = self
+            .detail_dir
+            .join(format!("{}.json", key.replace(['/', '\\', ':'], "_")));
+        let _ = fs::remove_file(disk_path);
     }
 
     pub fn detail(&self, kind: &str, id: Option<&str>) -> Result<DetailData, String> {

@@ -118,6 +118,12 @@ pub struct DetailData {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct QueueData {
+    pub currently_playing: Option<Track>,
+    pub queue: Vec<Track>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HomeData {
     pub profile: Option<Profile>,
     pub playlists: Vec<Playlist>,
@@ -330,6 +336,17 @@ pub fn parse_device(value: &Value) -> Option<Device> {
     })
 }
 
+pub fn parse_queue(value: &Value) -> QueueData {
+    QueueData {
+        currently_playing: value.get("currently_playing").and_then(parse_track),
+        queue: value
+            .get("queue")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(parse_track).collect())
+            .unwrap_or_default(),
+    }
+}
+
 pub fn parse_playback(value: &Value) -> Option<Playback> {
     if !value.is_object() {
         return None;
@@ -377,5 +394,62 @@ pub fn parse_search(value: &Value) -> SearchResults {
             .map(parse_artist)
             .filter(|artist| !artist.name.is_empty())
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_queue_with_current_and_upcoming_tracks() {
+        let value = json!({
+            "currently_playing": {
+                "id": "track-1",
+                "name": "Current Song",
+                "uri": "spotify:track:track-1",
+                "duration_ms": 123000,
+                "artists": [{ "id": "artist-1", "name": "Artist One" }],
+                "album": {
+                    "id": "album-1",
+                    "name": "Album One",
+                    "uri": "spotify:album:album-1",
+                    "images": [{ "url": "https://example.test/cover.jpg" }]
+                }
+            },
+            "queue": [
+                {
+                    "id": "track-2",
+                    "name": "Up Next",
+                    "uri": "spotify:track:track-2",
+                    "duration_ms": 90000,
+                    "artists": [{ "id": "artist-2", "name": "Artist Two" }]
+                },
+                { "name": "" },
+                { "name": "Episode without track id", "uri": "spotify:episode:ep-1" }
+            ]
+        });
+
+        let queue = parse_queue(&value);
+        let current = queue.currently_playing.expect("currently playing track");
+        assert_eq!(current.id, "track-1");
+        assert_eq!(current.name, "Current Song");
+        assert_eq!(current.artist_line(), "Artist One");
+        assert_eq!(
+            pick_image(&current.album.expect("album").images, 0).as_deref(),
+            Some("https://example.test/cover.jpg")
+        );
+        assert_eq!(queue.queue.len(), 2);
+        assert_eq!(queue.queue[0].name, "Up Next");
+        assert_eq!(queue.queue[0].artist_line(), "Artist Two");
+        assert_eq!(queue.queue[1].id, "ep-1");
+    }
+
+    #[test]
+    fn parses_empty_queue() {
+        let queue = parse_queue(&json!({ "currently_playing": null, "queue": [] }));
+        assert!(queue.currently_playing.is_none());
+        assert!(queue.queue.is_empty());
     }
 }
