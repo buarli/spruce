@@ -18,7 +18,8 @@ local caching, CSS parsing and the Soloist local playback process.
   shuffle, repeat, volume/mute, and device transfer. Playback plays on an active
   Spotify device, including the embedded **Spruce** local device. The progress
   and volume sliders support click-and-drag scrubbing with throttled API
-  updates.
+  updates. Press **Space** anywhere in Spruce (outside a text field) to
+  pause or resume playback.
 - Queue songs with **+ Queue** on any track row; the **Queue** page shows the
   currently playing track and upcoming songs, supports play-now on queued
   tracks, and refreshes manually or when playback advances. Upcoming songs can

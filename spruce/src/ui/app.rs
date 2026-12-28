@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    anchored, canvas, deferred, div, ease_in_out, ease_out_quint, img, linear_color_stop,
+    actions, anchored, canvas, deferred, div, ease_in_out, ease_out_quint, img, linear_color_stop,
     linear_gradient, point, prelude::*, px, quad, rgba, size, transparent_black, Anchor, AnyElement,
     Animation, AnimationExt as _, Bounds, ClickEvent, ClipboardItem, Context, DispatchPhase, Div, Entity,
     FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
@@ -20,6 +20,8 @@ use crate::backend::{
 use crate::ui::icons::{self, Icon};
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::theme::Palette;
+
+actions!(spruce, [TogglePlayPause]);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum View {
@@ -177,6 +179,14 @@ pub struct SpruceApp {
 
 impl SpruceApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let weak_app = cx.weak_entity();
+        gpui::App::on_action(cx, move |_: &TogglePlayPause, cx| {
+            let _ = weak_app.update(cx, |app, cx| {
+                if app.auth_logged_in {
+                    app.toggle_play_pause(cx);
+                }
+            });
+        });
         let backend = Backend::new();
         let mpris = MprisService::start();
         let auth = backend.auth_status();
@@ -7156,6 +7166,14 @@ impl SpruceApp {
             .relative()
             .flex()
             .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, window, cx| {
+                    if window.focused(cx).is_some() {
+                        window.blur(cx);
+                    }
+                }),
+            )
             .bg(p.bg)
             .text_color(p.text)
             .font_family(p.font())

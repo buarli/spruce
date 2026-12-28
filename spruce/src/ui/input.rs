@@ -4,6 +4,7 @@ use gpui::{
     actions, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    NoAction,
     MouseUpEvent, PaintQuad, Pixels, Point, Render, SharedString, Style, TextRun, UTF16Selection,
     UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, Rgba,
 };
@@ -54,6 +55,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("home", Home, Some("TextInput")),
         KeyBinding::new("end", End, Some("TextInput")),
         KeyBinding::new("enter", Submit, Some("TextInput")),
+        KeyBinding::new("space", NoAction {}, Some("TextInput")),
     ]
 }
 
@@ -209,6 +211,7 @@ impl TextInput {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         self.is_selecting = true;
         window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
