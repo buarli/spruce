@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use crate::backend::{
     mpris::{MprisCommand, MprisService, MprisState},
     pick_image, Backend, CacheData, CssFile, DetailData, Device, Image, LocalStatus, Playback,
-    Playlist, Profile, QueueData, SearchResults, Track,
+    Playlist, Profile, QueueData, SearchResults, Track, LIKED_CONTEXT,
 };
 use crate::ui::icons::{self, Icon};
 use crate::ui::input::{InputEvent, TextInput};
@@ -110,6 +110,7 @@ pub struct SpruceApp {
     recent: Vec<Track>,
     queue: QueueData,
     queue_loading: bool,
+    queue_epoch: u64,
     playback: Option<Playback>,
     devices: Vec<Device>,
     search_results: SearchResults,
@@ -124,6 +125,9 @@ pub struct SpruceApp {
     home_loading: bool,
     playback_polling: bool,
     playback_epoch: u64,
+    /// Playlist/album/collection currently being played, used to pick the next
+    /// track when Spotify's queue is empty.
+    play_context_uri: Option<String>,
     /// Optimistic play/pause state `(expected_is_playing, settle_until)`.
     /// Connect devices take a moment to confirm the transition, so poll
     /// snapshots that still show the old state are ignored briefly.
@@ -241,6 +245,9 @@ impl SpruceApp {
         let playlists = if logged_in { cache.playlists.clone() } else { Vec::new() };
         let recent = if logged_in { cache.recently_played.clone() } else { Vec::new() };
         let mut playback = if logged_in { cache.playback.clone() } else { None };
+        let initial_play_context = playback
+            .as_ref()
+            .and_then(|pb| pb.context_uri.clone());
         let mut playback_restored = false;
         if let Some(pb) = playback.as_mut() {
             if pb.item.is_some() {
@@ -276,6 +283,7 @@ impl SpruceApp {
             recent,
             queue: QueueData::default(),
             queue_loading: false,
+            queue_epoch: 0,
             playback,
             devices: Vec::new(),
             search_results: SearchResults::default(),
@@ -290,6 +298,7 @@ impl SpruceApp {
             home_loading: false,
             playback_polling: false,
             playback_epoch: 0,
+            play_context_uri: initial_play_context,
             playback_settle: None,
             local,
             themes,
@@ -912,6 +921,7 @@ impl SpruceApp {
                 this.playlists.clear();
                 this.recent.clear();
                 this.playback = None;
+                this.play_context_uri = None;
                 this.clear_playback_restored();
                 this.queue = QueueData::default();
                 this.queue_loading = false;
@@ -1165,6 +1175,40 @@ impl SpruceApp {
         let progress_jumped = previous
             .map(|prev| prev.progress_ms.abs_diff(playback.progress_ms) > 1500)
             .unwrap_or(false);
+        if item_changed {
+            let new_item = playback.item.clone();
+            let new_uri = new_item
+                .as_ref()
+                .map(|track| track.uri.clone())
+                .unwrap_or_default();
+            if !new_uri.is_empty()
+                && self
+                    .queue
+                    .queue
+                    .first()
+                    .is_some_and(|track| track.uri == new_uri)
+            {
+                self.queue.queue.remove(0);
+            } else {
+                // The track changed outside our own queue (external device,
+                // context switch). Drop stale upcoming entries so skip does
+                // not optimistically pop a track from the old queue.
+                self.queue.queue.clear();
+            }
+            self.queue.currently_playing = new_item;
+            self.queue_epoch = self.queue_epoch.wrapping_add(1);
+        }
+        if let Some(context) = playback
+            .context_uri
+            .clone()
+            .filter(|uri| !uri.is_empty())
+        {
+            self.play_context_uri = Some(context);
+        } else if let Some(hint) = self.play_context_uri.clone() {
+            // Keep our local context hint in the cached snapshot so skip can
+            // still advance within the playlist after Spotify omits it.
+            playback.context_uri = Some(hint);
+        }
         self.playback = Some(playback);
         if self.volume_drag.is_some() {
             if let Some(pb) = self.playback.as_mut() {
@@ -1365,6 +1409,7 @@ impl SpruceApp {
                     .unwrap_or_else(|| "off".to_string()),
                 device: self.playback.as_ref().and_then(|pb| pb.device.clone()),
                 item: Some(track),
+                context_uri: self.play_context_uri.clone(),
             });
         } else if let Some(playback) = self.playback.as_mut() {
             playback.is_playing = true;
@@ -1377,11 +1422,22 @@ impl SpruceApp {
         cx.notify();
     }
 
-    fn play_body(&mut self, body: Value, optimistic_track: Option<Track>, cx: &mut Context<Self>) {
+    fn play_body(
+        &mut self,
+        body: Value,
+        optimistic_track: Option<Track>,
+        context_hint: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let (preferred, active) = self.preferred_and_active();
         let backend = self.backend.clone();
         let previous_playback = self.playback.clone();
+        let previous_context = self.play_context_uri.clone();
+        self.play_context_uri = context_hint;
         self.removed_queue.clear();
+        self.queue_epoch = self.queue_epoch.wrapping_add(1);
+        self.queue.queue.clear();
+        self.queue.currently_playing = None;
         self.cancel_transport_sync();
         self.playback_epoch = self.playback_epoch.wrapping_add(1);
         let action_epoch = self.playback_epoch;
@@ -1398,15 +1454,18 @@ impl SpruceApp {
                 if let Err(error) = result {
                     this.set_toast(error, true);
                     this.playback = previous_playback;
+                    this.play_context_uri = previous_context;
                     this.playback_epoch = this.playback_epoch.wrapping_add(1);
                     this.playback_settle = None;
                     this.save_cache(cx);
+                    this.refresh_queue(cx);
                 }
                 this.sync_mpris();
                 this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                 this.request_playback(cx);
                 if succeeded {
                     this.start_fast_playback_polls(cx);
+                    this.refresh_queue_soon(Duration::from_millis(300), cx);
                 }
                 cx.notify();
             },
@@ -1419,12 +1478,36 @@ impl SpruceApp {
             cx.notify();
             return;
         }
-        let body = if let Some(context) = context_uri {
+        let context_hint = context_uri.clone();
+        let body = if context_uri.as_deref() == Some(LIKED_CONTEXT) {
+            let mut uris = vec![track.uri.clone()];
+            if let Some(detail) = self
+                .detail
+                .as_ref()
+                .filter(|detail| detail.kind == "liked")
+            {
+                if let Some(position) = detail
+                    .tracks
+                    .iter()
+                    .position(|item| item.uri == track.uri)
+                {
+                    uris.extend(
+                        detail
+                            .tracks
+                            .iter()
+                            .skip(position + 1)
+                            .filter(|item| !item.uri.is_empty())
+                            .map(|item| item.uri.clone()),
+                    );
+                }
+            }
+            json!({ "uris": uris })
+        } else if let Some(context) = context_uri {
             json!({ "context_uri": context, "offset": { "uri": track.uri } })
         } else {
             json!({ "uris": [track.uri] })
         };
-        self.play_body(body, Some(track), cx);
+        self.play_body(body, Some(track), context_hint, cx);
     }
 
     fn play_detail(&mut self, cx: &mut Context<Self>) {
@@ -1437,6 +1520,11 @@ impl SpruceApp {
             return;
         }
         let first = detail.tracks.first().cloned();
+        let context_hint = if detail.kind == "liked" {
+            Some(LIKED_CONTEXT.to_string())
+        } else {
+            detail.context_uri.clone()
+        };
         let body = if (detail.kind == "playlist" || detail.kind == "album")
             && detail.context_uri.is_some()
         {
@@ -1456,7 +1544,7 @@ impl SpruceApp {
             }
             json!({ "uris": uris })
         };
-        self.play_body(body, first, cx);
+        self.play_body(body, first, context_hint, cx);
     }
 
     fn play_recent(&mut self, cx: &mut Context<Self>) {
@@ -1473,7 +1561,7 @@ impl SpruceApp {
             return;
         }
         let first = self.recent.first().cloned();
-        self.play_body(json!({ "uris": uris }), first, cx);
+        self.play_body(json!({ "uris": uris }), first, None, cx);
     }
 
     fn queue_track(&mut self, track: Track, cx: &mut Context<Self>) {
@@ -1504,17 +1592,27 @@ impl SpruceApp {
     }
 
     fn refresh_queue(&mut self, cx: &mut Context<Self>) {
-        if self.queue_loading || !self.auth_logged_in {
+        if !self.auth_logged_in {
+            return;
+        }
+        if self.queue_loading {
+            // Invalidate the in-flight request; it will re-request when done.
+            self.queue_epoch = self.queue_epoch.wrapping_add(1);
             return;
         }
         self.queue_loading = true;
+        let epoch = self.queue_epoch;
         cx.notify();
         let backend = self.backend.clone();
         Self::spawn_bg(
             cx,
             move || backend.queue(),
-            |this, result, cx| {
+            move |this, result, cx| {
                 this.queue_loading = false;
+                if this.queue_epoch != epoch {
+                    this.refresh_queue(cx);
+                    return;
+                }
                 match result {
                     Ok(queue) => {
                         let upcoming = this.filter_removed_queue(queue.queue);
@@ -1596,10 +1694,15 @@ impl SpruceApp {
         let action_epoch = self.playback_epoch;
         self.sync_mpris();
         self.start_transport_sync(previous_item, previous_progress, cx);
+        let context_hint = self.play_context_uri.clone().or_else(|| {
+            self.playback
+                .as_ref()
+                .and_then(|playback| playback.context_uri.clone())
+        });
         let backend = self.backend.clone();
         Self::spawn_bg(
             cx,
-            move || backend.next(),
+            move || backend.next(context_hint.as_deref()),
             move |this, result, cx| {
                 if this.playback_epoch != action_epoch {
                     return;
@@ -1890,14 +1993,39 @@ impl SpruceApp {
             .as_ref()
             .map(|playback| playback.progress_ms)
             .unwrap_or(0);
-        if let Some(next) = self.queue.queue.first().cloned() {
-            self.queue.queue.remove(0);
-            self.queue.currently_playing = Some(next.clone());
-            if let Some(playback) = self.playback.as_mut() {
-                playback.item = Some(next);
-                playback.progress_ms = 0;
+        let current_item = self
+            .playback
+            .as_ref()
+            .and_then(|playback| playback.item.as_ref())
+            .cloned();
+        let queue_matches_current =
+            match (current_item.as_ref(), self.queue.currently_playing.as_ref()) {
+                (Some(current), Some(queued)) => {
+                    if !current.uri.is_empty() && !queued.uri.is_empty() {
+                        current.uri == queued.uri
+                    } else {
+                        current.id == queued.id
+                    }
+                }
+                _ => false,
+            };
+        let queue_has_next = queue_matches_current && !self.queue.queue.is_empty();
+        if queue_has_next {
+            if let Some(next) = self.queue.queue.first().cloned() {
+                self.queue.queue.remove(0);
+                self.queue.currently_playing = Some(next.clone());
+                if let Some(playback) = self.playback.as_mut() {
+                    playback.item = Some(next);
+                    playback.progress_ms = 0;
+                }
             }
+        } else {
+            // The upcoming list belongs to another track/context; don't pop a
+            // stale entry optimistically.
+            self.queue.queue.clear();
+            self.queue.currently_playing = current_item;
         }
+        self.queue_epoch = self.queue_epoch.wrapping_add(1);
         self.clear_playback_restored();
         self.cancel_transport_sync();
         self.playback_epoch = self.playback_epoch.wrapping_add(1);
@@ -1905,10 +2033,36 @@ impl SpruceApp {
         self.track_menu = None;
         self.sync_mpris();
         self.start_transport_sync(previous_item, previous_progress, cx);
+        let context_hint = self.play_context_uri.clone().or_else(|| {
+            self.playback
+                .as_ref()
+                .and_then(|playback| playback.context_uri.clone())
+        });
+        let force_context_next = !queue_has_next && context_hint.is_some();
+        let current_uri_hint = self
+            .playback
+            .as_ref()
+            .and_then(|playback| playback.item.as_ref())
+            .map(|track| track.uri.clone());
+        let repeat_context = self
+            .playback
+            .as_ref()
+            .is_some_and(|playback| playback.repeat_state == "context");
         let backend = self.backend.clone();
         Self::spawn_bg(
             cx,
-            move || backend.next(),
+            move || {
+                if force_context_next
+                    && backend.next_in_context(
+                        context_hint.as_deref(),
+                        current_uri_hint.as_deref(),
+                        repeat_context,
+                    )?
+                {
+                    return Ok(());
+                }
+                backend.next(context_hint.as_deref())
+            },
             move |this, result, cx| {
                 if this.playback_epoch != action_epoch {
                     return;
@@ -4291,7 +4445,11 @@ impl SpruceApp {
         }
         let detail = self.detail.as_ref().expect("detail checked above");
 
-        let context_uri = detail.context_uri.clone();
+        let context_uri = if detail.kind == "liked" {
+            Some(LIKED_CONTEXT.to_string())
+        } else {
+            detail.context_uri.clone()
+        };
         let cover_size = if p.compact { 144. } else { 176. };
         let header = div()
             .flex()

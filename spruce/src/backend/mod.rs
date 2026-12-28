@@ -4,7 +4,7 @@ pub mod local;
 pub mod models;
 pub mod mpris;
 
-pub use core::Backend;
+pub use core::{Backend, LIKED_CONTEXT};
 pub use css::CssFile;
 pub use local::LocalStatus;
 pub use models::*;

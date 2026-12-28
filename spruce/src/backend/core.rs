@@ -20,6 +20,9 @@ use super::write_atomic;
 
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
 pub const RATE_LIMIT_PREFIX: &str = "Spotify is rate limiting requests";
+/// Synthetic playback context used for the Liked Songs collection, which
+/// Spotify's playback endpoint does not accept as a `context_uri`.
+pub const LIKED_CONTEXT: &str = "spruce:liked";
 const SCOPES: &str = "user-read-private user-read-email user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private user-library-read user-read-recently-played streaming";
 const MAX_API_ATTEMPTS: u32 = 4;
 const RETRY_BASE_DELAY_MS: u64 = 200;
@@ -513,7 +516,7 @@ impl Backend {
                     title: "Liked Songs".to_string(),
                     subtitle: format!("{count} songs in your collection"),
                     image: None,
-                    context_uri: None,
+                    context_uri: Some(LIKED_CONTEXT.to_string()),
                     tracks,
                 })
             }
@@ -634,6 +637,15 @@ impl Backend {
         body: Value,
     ) -> Result<(), String> {
         let _transport = self.lock_transport();
+        self.play_unlocked(preferred_device, active_device, body)
+    }
+
+    fn play_unlocked(
+        &self,
+        preferred_device: Option<&str>,
+        active_device: Option<&str>,
+        body: Value,
+    ) -> Result<(), String> {
         let local = self.local.status();
         let selected = preferred_device
             .filter(|id| !id.is_empty())
@@ -760,20 +772,290 @@ impl Backend {
         }
     }
 
-    pub fn next(&self) -> Result<(), String> {
+    pub fn next(&self, context_hint: Option<&str>) -> Result<(), String> {
         let _transport = self.lock_transport();
         match self.api("POST", "/me/player/next", None) {
             Ok(_) => Ok(()),
             Err(error) if error.contains("Restriction violated") => {
-                if let Ok(queue) = self.queue() {
-                    if queue.queue.is_empty() {
+                let queue_empty = match self.queue() {
+                    Ok(queue) => queue.queue.is_empty(),
+                    Err(_) => false,
+                };
+                if queue_empty {
+                    // Spotify refuses to skip when its queue has no upcoming
+                    // item. Fall back to advancing inside the playlist, album
+                    // or collection that is currently playing.
+                    if self.play_next_in_context(context_hint, None, false)? {
                         return Ok(());
                     }
+                    return Ok(());
                 }
                 Err(error)
             }
             Err(error) => Err(error),
         }
+    }
+
+    pub fn next_in_context(
+        &self,
+        context_hint: Option<&str>,
+        current_uri_hint: Option<&str>,
+        repeat_context_hint: bool,
+    ) -> Result<bool, String> {
+        let _transport = self.lock_transport();
+        self.play_next_in_context(context_hint, current_uri_hint, repeat_context_hint)
+    }
+
+    fn play_next_in_context(
+        &self,
+        context_hint: Option<&str>,
+        current_uri_hint: Option<&str>,
+        repeat_context_hint: bool,
+    ) -> Result<bool, String> {
+        if let Ok(queue) = self.queue() {
+            if !queue.queue.is_empty() {
+                // Spotify does have an upcoming queue (for example a track the
+                // user explicitly queued); let the normal skip handle it.
+                return Ok(false);
+            }
+        }
+        let playback = self.playback().ok().flatten();
+        let Some(current_uri) = playback
+            .as_ref()
+            .and_then(|playback| playback.item.as_ref())
+            .map(|track| track.uri.clone())
+            .filter(|uri| !uri.is_empty())
+            .or_else(|| {
+                current_uri_hint
+                    .filter(|uri| !uri.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+        else {
+            return Ok(false);
+        };
+        let context_uri = playback
+            .as_ref()
+            .and_then(|playback| playback.context_uri.clone())
+            .filter(|uri| !uri.is_empty())
+            .or_else(|| {
+                context_hint
+                    .filter(|uri| !uri.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let Some(context_uri) = context_uri else {
+            return Ok(false);
+        };
+        let Ok(uris) = self.context_track_uris(&context_uri) else {
+            return Ok(false);
+        };
+        let repeat_context = playback
+            .as_ref()
+            .map(|playback| playback.repeat_state == "context")
+            .unwrap_or(repeat_context_hint);
+        let Some(next_uri) = next_uri_in_list(&uris, &current_uri, repeat_context) else {
+            return Ok(false);
+        };
+        let device_id = playback
+            .as_ref()
+            .and_then(|playback| playback.device.as_ref())
+            .map(|device| device.id.clone());
+        let body = if is_collection_context(&context_uri) || !context_uri.starts_with("spotify:") {
+            json!({ "uris": [next_uri] })
+        } else if context_uri.starts_with("spotify:artist:") {
+            json!({ "uris": [next_uri] })
+        } else {
+            json!({
+                "context_uri": context_uri,
+                "offset": { "uri": next_uri }
+            })
+        };
+        self.play_unlocked(device_id.as_deref(), device_id.as_deref(), body)?;
+        Ok(true)
+    }
+
+    fn context_track_uris(&self, context_uri: &str) -> Result<Vec<String>, String> {
+        if context_uri == LIKED_CONTEXT
+            || is_collection_context(context_uri)
+            || context_uri == "spotify:collection"
+        {
+            let mut uris = Vec::new();
+            let mut offset = 0u32;
+            loop {
+                let value = self.api(
+                    "GET",
+                    &format!("/me/tracks?limit=50&offset={offset}"),
+                    None,
+                )?;
+                let items = value
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let count = items.len();
+                for entry in &items {
+                    if let Some(uri) = entry
+                        .get("track")
+                        .and_then(|track| track.get("uri"))
+                        .and_then(Value::as_str)
+                    {
+                        if !uri.is_empty() {
+                            uris.push(uri.to_string());
+                        }
+                    }
+                }
+                offset += count as u32;
+                let has_next = value.get("next").is_some_and(|next| !next.is_null());
+                let total = value.get("total").and_then(Value::as_u64);
+                if count == 0
+                    || !has_next
+                    || total.is_some_and(|total| offset as u64 >= total)
+                {
+                    break;
+                }
+            }
+            return Ok(uris);
+        }
+        if let Some(id) = context_uri.strip_prefix("spotify:playlist:") {
+            let mut uris = Vec::new();
+            let mut offset = 0u32;
+            match self.fetch_playlist_uris(id, &mut uris, &mut offset) {
+                Ok(()) => return Ok(uris),
+                Err(error) => {
+                    // Fall back to the cached detail payload when the items
+                    // endpoint is unavailable for this playlist.
+                    if let Ok(detail) = self.detail("playlist", Some(id)) {
+                        let cached: Vec<String> = detail
+                            .tracks
+                            .into_iter()
+                            .map(|track| track.uri)
+                            .filter(|uri| !uri.is_empty())
+                            .collect();
+                        if !cached.is_empty() {
+                            return Ok(cached);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(id) = context_uri.strip_prefix("spotify:album:") {
+            let mut uris = Vec::new();
+            let mut offset = 0u32;
+            loop {
+                let value = self.api(
+                    "GET",
+                    &format!(
+                        "/albums/{}/tracks?limit=50&offset={offset}",
+                        encode_component(id)
+                    ),
+                    None,
+                )?;
+                let items = value
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let count = items.len();
+                for item in &items {
+                    if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+                        if !uri.is_empty() {
+                            uris.push(uri.to_string());
+                        }
+                    }
+                }
+                offset += count as u32;
+                let has_next = value.get("next").is_some_and(|next| !next.is_null());
+                let total = value.get("total").and_then(Value::as_u64);
+                if count == 0
+                    || !has_next
+                    || total.is_some_and(|total| offset as u64 >= total)
+                {
+                    break;
+                }
+            }
+            return Ok(uris);
+        }
+        if let Some(id) = context_uri.strip_prefix("spotify:artist:") {
+            let value = self.api(
+                "GET",
+                &format!(
+                    "/artists/{}/top-tracks?market=from_token",
+                    encode_component(id)
+                ),
+                None,
+            )?;
+            return Ok(value
+                .get("tracks")
+                .and_then(Value::as_array)
+                .map(|tracks| {
+                    tracks
+                        .iter()
+                        .filter_map(|track| track.get("uri").and_then(Value::as_str))
+                        .filter(|uri| !uri.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default());
+        }
+        Ok(Vec::new())
+    }
+
+    fn fetch_playlist_uris(
+        &self,
+        id: &str,
+        uris: &mut Vec<String>,
+        offset: &mut u32,
+    ) -> Result<(), String> {
+        loop {
+            let value = self.api(
+                "GET",
+                &format!(
+                    "/playlists/{}/items?limit=100&offset={}",
+                    encode_component(id),
+                    *offset
+                ),
+                None,
+            )?;
+            let items = value
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let count = items.len();
+            for entry in &items {
+                let item = entry.get("item").or_else(|| entry.get("track"));
+                let Some(item) = item else { continue };
+                let is_local = item
+                    .get("is_local")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || entry
+                        .get("is_local")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let kind = item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("track");
+                if is_local || kind != "track" {
+                    continue;
+                }
+                let uri = item.get("uri").and_then(Value::as_str).unwrap_or_default();
+                if uri.starts_with("spotify:track:") {
+                    uris.push(uri.to_string());
+                }
+            }
+            *offset += count as u32;
+            let has_next = value.get("next").is_some_and(|next| !next.is_null());
+            let total = value.get("total").and_then(Value::as_u64);
+            if count == 0
+                || !has_next
+                || total.is_some_and(|total| *offset as u64 >= total)
+            {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub fn previous(&self) -> Result<(), String> {
@@ -915,6 +1197,21 @@ fn parse_token_response(text: &str, previous: Option<&Token>) -> Result<Token, S
             .or_else(|| previous.and_then(|token| token.refresh_token.clone())),
         expires_at: now_secs().saturating_add(parsed.expires_in),
     })
+}
+
+fn is_collection_context(uri: &str) -> bool {
+    uri.ends_with(":collection")
+}
+
+fn next_uri_in_list(uris: &[String], current_uri: &str, repeat_context: bool) -> Option<String> {
+    let position = uris.iter().position(|uri| uri == current_uri)?;
+    if position + 1 < uris.len() {
+        Some(uris[position + 1].clone())
+    } else if repeat_context && !uris.is_empty() {
+        Some(uris[0].clone())
+    } else {
+        None
+    }
 }
 
 fn is_retryable_play_error(error: &str) -> bool {
@@ -1074,6 +1371,31 @@ mod tests {
             let status = reqwest::StatusCode::from_u16(code).unwrap();
             assert!(!is_transient_status(status), "expected {code} not to be transient");
         }
+    }
+
+    #[test]
+    fn next_uri_follows_playlist_order_and_wraps_only_on_repeat_context() {
+        let uris = vec![
+            "spotify:track:a".to_string(),
+            "spotify:track:b".to_string(),
+            "spotify:track:c".to_string(),
+        ];
+        assert_eq!(
+            next_uri_in_list(&uris, "spotify:track:a", false).as_deref(),
+            Some("spotify:track:b")
+        );
+        assert_eq!(
+            next_uri_in_list(&uris, "spotify:track:b", true).as_deref(),
+            Some("spotify:track:c")
+        );
+        assert_eq!(next_uri_in_list(&uris, "spotify:track:c", false), None);
+        assert_eq!(
+            next_uri_in_list(&uris, "spotify:track:c", true).as_deref(),
+            Some("spotify:track:a")
+        );
+        assert_eq!(next_uri_in_list(&uris, "spotify:track:missing", true), None);
+        assert!(is_collection_context("spotify:user:abc:collection"));
+        assert!(!is_collection_context("spotify:playlist:abc"));
     }
 
     #[test]

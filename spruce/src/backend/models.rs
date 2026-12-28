@@ -96,6 +96,9 @@ pub struct Playback {
     pub repeat_state: String,
     pub device: Option<Device>,
     pub item: Option<Track>,
+    /// Spotify playback context (playlist, album, artist, collection) when known.
+    #[serde(default)]
+    pub context_uri: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -367,6 +370,12 @@ pub fn parse_playback(value: &Value) -> Option<Playback> {
         repeat_state: text(value, "repeat_state"),
         device: value.get("device").and_then(parse_device),
         item: value.get("item").and_then(parse_track),
+        context_uri: value
+            .get("context")
+            .and_then(|context| context.get("uri"))
+            .and_then(Value::as_str)
+            .filter(|uri| !uri.is_empty())
+            .map(ToOwned::to_owned),
     })
 }
 
@@ -451,5 +460,38 @@ mod tests {
         let queue = parse_queue(&json!({ "currently_playing": null, "queue": [] }));
         assert!(queue.currently_playing.is_none());
         assert!(queue.queue.is_empty());
+    }
+
+    #[test]
+    fn parses_playback_context_and_old_cache_entries() {
+        let value = json!({
+            "is_playing": true,
+            "progress_ms": 42000,
+            "repeat_state": "context",
+            "context": {
+                "type": "playlist",
+                "uri": "spotify:playlist:abc"
+            },
+            "item": {
+                "id": "track-1",
+                "name": "Current Song",
+                "uri": "spotify:track:track-1",
+                "artists": [{ "id": "artist-1", "name": "Artist One" }]
+            }
+        });
+        let playback = parse_playback(&value).expect("playback");
+        assert_eq!(playback.context_uri.as_deref(), Some("spotify:playlist:abc"));
+        assert_eq!(playback.repeat_state, "context");
+
+        let old_cache: Playback = serde_json::from_value(json!({
+            "is_playing": false,
+            "progress_ms": 0,
+            "shuffle_state": false,
+            "repeat_state": "off",
+            "device": null,
+            "item": null
+        }))
+        .expect("older cache without context");
+        assert!(old_cache.context_uri.is_none());
     }
 }
