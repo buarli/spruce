@@ -5115,10 +5115,12 @@ dependencies = [
 name = "spruce"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "dirs 5.0.1",
  "env_logger",
  "flate2",
+ "futures",
  "gpui",
  "gpui_platform",
  "libc",

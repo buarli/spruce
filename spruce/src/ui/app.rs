@@ -3,15 +3,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, ease_in_out, ease_out_quint, linear_color_stop, linear_gradient, point,
+    canvas, div, ease_in_out, ease_out_quint, img, linear_color_stop, linear_gradient, point,
     prelude::*, px, quad, rgba, size, transparent_black, AnyElement, Animation, AnimationExt as _,
-    Bounds, Context, Div, Entity, FontWeight, IntoElement, MouseDownEvent, Render,
-    Rgba, Subscription, Window,
+    Bounds, Context, DispatchPhase, Div, Entity, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, Rgba, Subscription,
+    Window,
 };
 use serde_json::{json, Value};
 
 use crate::backend::{
-    Backend, CacheData, CssFile, DetailData, Device, LocalStatus, Playback, Playlist, Profile, SearchResults, Track,
+    pick_image, Backend, CacheData, CssFile, DetailData, Device, Image, LocalStatus, Playback,
+    Playlist, Profile, SearchResults, Track,
 };
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::theme::Palette;
@@ -29,6 +31,37 @@ struct Toast {
     message: String,
     error: bool,
     at: Instant,
+}
+
+const VOLUME_SEND_INTERVAL: Duration = Duration::from_millis(100);
+const SEEK_SEND_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy)]
+struct VolumeDrag {
+    left: Pixels,
+    width: Pixels,
+    last_request_at: Instant,
+    last_requested_volume: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ProgressDrag {
+    left: Pixels,
+    width: Pixels,
+    last_request_at: Instant,
+    last_requested_position: u64,
+}
+
+fn volume_from_fraction(fraction: f32) -> u32 {
+    (fraction.clamp(0.0, 1.0) * 100.0).round() as u32
+}
+
+fn fraction_from_x(left: Pixels, width: Pixels, x: Pixels) -> f32 {
+    if width.as_f32() <= 0.0 {
+        0.0
+    } else {
+        ((x - left) / width).clamp(0.0, 1.0)
+    }
 }
 
 pub struct SpruceApp {
@@ -69,6 +102,12 @@ pub struct SpruceApp {
     volume: u32,
     last_volume: u32,
     muted: bool,
+    volume_drag: Option<VolumeDrag>,
+    volume_in_flight: Option<u32>,
+    volume_queued: Option<u32>,
+    progress_drag: Option<ProgressDrag>,
+    seek_in_flight: Option<u64>,
+    seek_queued: Option<u64>,
     toast: Option<Toast>,
     toast_seq: u64,
     last_tick: Instant,
@@ -118,7 +157,6 @@ impl SpruceApp {
             cx.new(|cx| {
                 let mut input = TextInput::new("Search songs, albums, artists…", cx);
                 input.set_style(p.surface, p.outline, p.text, p.dim, p.accent, p.radius_sm);
-                input.height = 38.0;
                 input
             })
         };
@@ -199,6 +237,12 @@ impl SpruceApp {
             volume,
             last_volume: if volume > 0 { volume } else { 60 },
             muted: false,
+            volume_drag: None,
+            volume_in_flight: None,
+            volume_queued: None,
+            progress_drag: None,
+            seek_in_flight: None,
+            seek_queued: None,
             toast: None,
             toast_seq: 0,
             last_tick: Instant::now(),
@@ -286,19 +330,21 @@ impl SpruceApp {
         self.last_tick = now;
         let mut changed = false;
 
-        if let Some(playback) = self.playback.as_mut() {
-            if playback.is_playing {
-                let duration = playback
-                    .item
-                    .as_ref()
-                    .map(|track| track.duration_ms)
-                    .unwrap_or(0);
-                if duration > 0 {
-                    playback.progress_ms = (playback.progress_ms + elapsed).min(duration);
-                } else {
-                    playback.progress_ms += elapsed;
+        if self.progress_drag.is_none() {
+            if let Some(playback) = self.playback.as_mut() {
+                if playback.is_playing {
+                    let duration = playback
+                        .item
+                        .as_ref()
+                        .map(|track| track.duration_ms)
+                        .unwrap_or(0);
+                    if duration > 0 {
+                        playback.progress_ms = (playback.progress_ms + elapsed).min(duration);
+                    } else {
+                        playback.progress_ms += elapsed;
+                    }
+                    changed = true;
                 }
-                changed = true;
             }
         }
 
@@ -482,7 +528,6 @@ impl SpruceApp {
                 this.preferred_device_id = None;
                 this.drawer_open = false;
                 this.device_menu_open = false;
-                this.local = LocalStatus::default();
                 this.local = this.backend.local_status();
                 this.pairing_notice_shown = false;
                 this.auth_error = None;
@@ -502,9 +547,15 @@ impl SpruceApp {
         Self::spawn_bg(
             cx,
             move || {
-                let home = backend.fetch_home();
-                let devices = backend.devices().unwrap_or_default();
-                (home, devices)
+                std::thread::scope(|scope| {
+                    let home = scope.spawn(|| backend.fetch_home());
+                    let devices = scope.spawn(|| backend.devices().unwrap_or_default());
+                    (
+                        home.join()
+                            .unwrap_or_else(|_| Err("Could not load your library.".to_string())),
+                        devices.join().unwrap_or_default(),
+                    )
+                })
             },
             |this, (home_result, devices), cx| {
                 this.home_loading = false;
@@ -518,16 +569,18 @@ impl SpruceApp {
                         if home.playback.is_some() {
                             this.playback = home.playback;
                         }
-                        if let Some(device) = this
-                            .playback
-                            .as_ref()
-                            .and_then(|playback| playback.device.as_ref())
-                        {
-                            if let Some(volume) = device.volume_percent {
-                                this.volume = volume;
-                                if volume > 0 {
-                                    this.last_volume = volume;
-                                    this.muted = false;
+                        if this.volume_drag.is_none() {
+                            if let Some(device) = this
+                                .playback
+                                .as_ref()
+                                .and_then(|playback| playback.device.as_ref())
+                            {
+                                if let Some(volume) = device.volume_percent {
+                                    this.volume = volume;
+                                    if volume > 0 {
+                                        this.last_volume = volume;
+                                        this.muted = false;
+                                    }
                                 }
                             }
                         }
@@ -584,26 +637,66 @@ impl SpruceApp {
         );
     }
 
-    fn apply_playback(&mut self, playback: Playback, cx: &mut Context<Self>) {
-        if let Some(device) = playback.device.as_ref() {
-            if let Some(volume) = device.volume_percent {
-                if self.volume != volume {
-                    self.volume = volume;
-                    if volume > 0 {
-                        self.last_volume = volume;
-                        self.muted = false;
+    fn apply_playback(&mut self, mut playback: Playback, cx: &mut Context<Self>) {
+        let previous = self.playback.as_ref();
+        let item_changed = playback.item.as_ref().map(|track| track.id.as_str())
+            != previous
+                .and_then(|pb| pb.item.as_ref())
+                .map(|track| track.id.as_str());
+        let state_changed = match previous {
+            Some(prev) => {
+                prev.is_playing != playback.is_playing
+                    || prev.shuffle_state != playback.shuffle_state
+                    || prev.repeat_state != playback.repeat_state
+            }
+            None => true,
+        };
+        let device_changed = match (
+            previous.and_then(|pb| pb.device.as_ref()),
+            playback.device.as_ref(),
+        ) {
+            (Some(prev), Some(next)) => {
+                prev.id != next.id
+                    || prev.name != next.name
+                    || prev.kind != next.kind
+                    || prev.is_active != next.is_active
+                    || prev.volume_percent != next.volume_percent
+            }
+            (None, Some(_)) | (Some(_), None) => true,
+            (None, None) => false,
+        };
+        let mut volume_changed = false;
+        if self.volume_drag.is_none() {
+            if let Some(device) = playback.device.as_ref() {
+                if let Some(volume) = device.volume_percent {
+                    if self.volume != volume {
+                        self.volume = volume;
+                        volume_changed = true;
+                        if volume > 0 {
+                            self.last_volume = volume;
+                            self.muted = false;
+                        }
                     }
                 }
             }
         }
-        let item_changed = playback.item.as_ref().map(|track| track.id.as_str())
-            != self
-                .playback
-                .as_ref()
-                .and_then(|pb| pb.item.as_ref())
-                .map(|track| track.id.as_str());
+        if self.progress_drag.is_some() {
+            if let Some(progress) = previous.map(|pb| pb.progress_ms) {
+                playback.progress_ms = progress;
+            }
+        }
+        let progress_jumped = previous
+            .map(|prev| prev.progress_ms.abs_diff(playback.progress_ms) > 1500)
+            .unwrap_or(false);
         self.playback = Some(playback);
-        if item_changed {
+        if self.volume_drag.is_some() {
+            if let Some(pb) = self.playback.as_mut() {
+                if let Some(device) = pb.device.as_mut() {
+                    device.volume_percent = Some(self.volume);
+                }
+            }
+        }
+        if item_changed || state_changed || device_changed || volume_changed || progress_jumped {
             cx.notify();
         }
     }
@@ -763,16 +856,12 @@ impl SpruceApp {
         Self::spawn_bg(
             cx,
             move || backend.play(preferred.as_deref(), active.as_deref(), body),
-            |this, result, cx| match result {
-                Ok(()) => {
-                    this.last_playback_poll = Instant::now() - Duration::from_secs(10);
-                    this.request_playback(cx);
-                }
-                Err(error) => {
+            |this, result, cx| {
+                if let Err(error) = result {
                     this.set_toast(error, true);
-                    this.last_playback_poll = Instant::now() - Duration::from_secs(10);
-                    this.request_playback(cx);
                 }
+                this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                this.request_playback(cx);
             },
         );
     }
@@ -949,36 +1038,131 @@ impl SpruceApp {
         self.playback_command(cx, move |backend| backend.repeat(&next));
     }
 
-    fn seek_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        let Some(playback) = self.playback.as_ref() else {
-            return;
-        };
-        let duration = playback
-            .item
+    fn playback_duration(&self) -> u64 {
+        self.playback
             .as_ref()
+            .and_then(|pb| pb.item.as_ref())
             .map(|track| track.duration_ms)
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+
+    fn position_from_fraction(&self, fraction: f32) -> Option<u64> {
+        let duration = self.playback_duration();
         if duration == 0 {
-            return;
+            return None;
         }
-        let position = ((duration as f64) * (fraction.clamp(0.0, 1.0) as f64)) as u64;
+        Some(((duration as f64) * (fraction.clamp(0.0, 1.0) as f64)) as u64)
+    }
+
+    fn apply_progress_local(&mut self, position: u64, cx: &mut Context<Self>) {
+        let duration = self.playback_duration();
+        let position = if duration > 0 {
+            position.min(duration)
+        } else {
+            position
+        };
         if let Some(pb) = self.playback.as_mut() {
             pb.progress_ms = position;
         }
         cx.notify();
+    }
+
+    fn send_seek(&mut self, position: u64, cx: &mut Context<Self>) {
+        if let Some(in_flight) = self.seek_in_flight {
+            self.seek_queued = if in_flight == position { None } else { Some(position) };
+            return;
+        }
+        self.start_seek_request(position, cx);
+    }
+
+    fn start_seek_request(&mut self, position: u64, cx: &mut Context<Self>) {
+        self.seek_in_flight = Some(position);
         let backend = self.backend.clone();
         Self::spawn_bg(
             cx,
             move || backend.seek(position),
-            |this, result, _cx| {
+            |this, result, cx| {
                 if let Err(error) = result {
                     this.set_toast(error, true);
+                }
+                this.seek_in_flight = None;
+                if let Some(next) = this.seek_queued.take() {
+                    this.start_seek_request(next, cx);
                 }
             },
         );
     }
 
-    fn set_volume(&mut self, volume: u32, cx: &mut Context<Self>) {
+    fn begin_progress_drag(
+        &mut self,
+        fraction: f32,
+        left: Pixels,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(position) = self.position_from_fraction(fraction) else {
+            return;
+        };
+        self.progress_drag = Some(ProgressDrag {
+            left,
+            width,
+            last_request_at: Instant::now(),
+            last_requested_position: position,
+        });
+        self.apply_progress_local(position, cx);
+        self.send_seek(position, cx);
+    }
+
+    fn update_progress_drag(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let Some(position) = self.position_from_fraction(fraction) else {
+            return;
+        };
+        let now = Instant::now();
+        let changed = self.playback.as_ref().map(|pb| pb.progress_ms) != Some(position);
+        let should_send = if let Some(drag) = self.progress_drag.as_mut() {
+            if drag.last_requested_position != position
+                && now.duration_since(drag.last_request_at) >= SEEK_SEND_INTERVAL
+            {
+                drag.last_request_at = now;
+                drag.last_requested_position = position;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed || should_send {
+            self.apply_progress_local(position, cx);
+        }
+        if should_send {
+            self.send_seek(position, cx);
+        }
+    }
+
+    fn finish_progress_drag(&mut self, fraction: Option<f32>, cx: &mut Context<Self>) {
+        let Some(drag) = self.progress_drag.take() else {
+            return;
+        };
+        let position = fraction
+            .and_then(|fraction| self.position_from_fraction(fraction))
+            .unwrap_or_else(|| {
+                self.playback
+                    .as_ref()
+                    .map(|pb| pb.progress_ms)
+                    .unwrap_or(0)
+            });
+        if self.playback.as_ref().map(|pb| pb.progress_ms) != Some(position) {
+            self.apply_progress_local(position, cx);
+        } else {
+            cx.notify();
+        }
+        if drag.last_requested_position != position {
+            self.send_seek(position, cx);
+        }
+    }
+
+    fn apply_volume_local(&mut self, volume: u32, cx: &mut Context<Self>) {
         let volume = volume.min(100);
         self.volume = volume;
         if volume > 0 {
@@ -993,21 +1177,99 @@ impl SpruceApp {
             }
         }
         cx.notify();
+    }
+
+    fn send_volume(&mut self, volume: u32, cx: &mut Context<Self>) {
+        let volume = volume.min(100);
+        if let Some(in_flight) = self.volume_in_flight {
+            self.volume_queued = if in_flight == volume { None } else { Some(volume) };
+            return;
+        }
+        self.start_volume_request(volume, cx);
+    }
+
+    fn start_volume_request(&mut self, volume: u32, cx: &mut Context<Self>) {
+        let volume = volume.min(100);
+        self.volume_in_flight = Some(volume);
         let backend = self.backend.clone();
         Self::spawn_bg(
             cx,
             move || backend.set_volume(volume),
-            |this, result, _cx| {
+            |this, result, cx| {
                 if let Err(error) = result {
                     this.set_toast(error, true);
+                }
+                this.volume_in_flight = None;
+                if let Some(next) = this.volume_queued.take() {
+                    this.start_volume_request(next, cx);
                 }
             },
         );
     }
 
-    fn set_volume_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        let volume = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
-        self.set_volume(volume, cx);
+    fn set_volume(&mut self, volume: u32, cx: &mut Context<Self>) {
+        let volume = volume.min(100);
+        self.apply_volume_local(volume, cx);
+        self.send_volume(volume, cx);
+    }
+
+    fn begin_volume_drag(
+        &mut self,
+        volume: u32,
+        left: Pixels,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        self.volume_drag = Some(VolumeDrag {
+            left,
+            width,
+            last_request_at: now,
+            last_requested_volume: volume,
+        });
+        self.apply_volume_local(volume, cx);
+        self.send_volume(volume, cx);
+    }
+
+    fn update_volume_drag(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let volume = volume_from_fraction(fraction);
+        let now = Instant::now();
+        let changed = self.volume != volume;
+        let should_send = if let Some(drag) = self.volume_drag.as_mut() {
+            if drag.last_requested_volume != volume
+                && now.duration_since(drag.last_request_at) >= VOLUME_SEND_INTERVAL
+            {
+                drag.last_request_at = now;
+                drag.last_requested_volume = volume;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed || should_send {
+            self.apply_volume_local(volume, cx);
+        }
+        if should_send {
+            self.send_volume(volume, cx);
+        }
+    }
+
+    fn finish_volume_drag(&mut self, fraction: Option<f32>, cx: &mut Context<Self>) {
+        let Some(drag) = self.volume_drag.take() else {
+            return;
+        };
+        let volume = fraction
+            .map(volume_from_fraction)
+            .unwrap_or(self.volume)
+            .min(100);
+        if self.volume != volume || fraction.is_some() {
+            self.apply_volume_local(volume, cx);
+        }
+        if drag.last_requested_volume != volume {
+            self.send_volume(volume, cx);
+        }
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
@@ -1085,11 +1347,9 @@ impl SpruceApp {
                                 .map(|theme| theme.name.clone())
                                 .unwrap_or_else(|| "Default".to_string());
                         }
-                        let enabled = this.enabled_snippets.clone();
-                        this.enabled_snippets = enabled
-                            .into_iter()
-                            .filter(|name| this.snippets.iter().any(|snippet| &snippet.name == name))
-                            .collect();
+                        let snippets = &this.snippets;
+                        this.enabled_snippets
+                            .retain(|name| snippets.iter().any(|snippet| &snippet.name == name));
                         this.theme_hashes = this
                             .themes
                             .iter()
@@ -1167,7 +1427,6 @@ impl SpruceApp {
                             .map(|device| device.id == self.local.device_id)
                             .unwrap_or(false),
                         volume_percent: Some(self.volume),
-                        supports_volume: true,
                     },
                 );
             }
@@ -1362,6 +1621,7 @@ impl SpruceApp {
                                 "login-pulse",
                                 Animation::new(Duration::from_millis(700))
                                     .repeat()
+                                    .with_max_fps(30.0)
                                     .with_easing(ease_in_out),
                                 |el, delta| el.opacity(0.55 + 0.45 * delta),
                             )
@@ -1411,7 +1671,9 @@ impl SpruceApp {
             .child(
                 card.with_animation(
                     "login-card-in",
-                    Animation::new(Duration::from_millis(420)).with_easing(ease_out_quint()),
+                    Animation::new(Duration::from_millis(420))
+                        .with_max_fps(60.0)
+                        .with_easing(ease_out_quint()),
                     |el, delta| el.opacity(delta),
                 ),
             )
@@ -1546,7 +1808,7 @@ impl SpruceApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_detail("playlist", id_for_click.clone(), cx);
                     }))
-                    .child(cover(&playlist.name, 30.0, p))
+                    .child(cover_images(&playlist.images, 1, &playlist.name, 30.0, p))
                     .child(
                         div()
                             .flex_1()
@@ -1851,6 +2113,7 @@ impl SpruceApp {
                                     "refresh-pulse",
                                     Animation::new(Duration::from_millis(700))
                                         .repeat()
+                                        .with_max_fps(30.0)
                                         .with_easing(ease_in_out),
                                     |el, delta| el.opacity(0.3 + 0.7 * delta),
                                 ),
@@ -1968,9 +2231,7 @@ impl SpruceApp {
             .playback
             .as_ref()
             .and_then(|pb| pb.item.as_ref())
-            .map(|item| item.id.clone())
-            .as_deref()
-            == Some(track.id.as_str());
+            .is_some_and(|item| item.id == track.id);
         let is_playing = current
             && self
                 .playback
@@ -2017,7 +2278,7 @@ impl SpruceApp {
                         }),
                 )
             })
-            .child(cover(&track.name, if p.compact { 32. } else { 40. }, p))
+            .child(track_cover(track, if p.compact { 32. } else { 40. }, p))
             .child(
                 div()
                     .flex_1()
@@ -2086,7 +2347,7 @@ impl SpruceApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_detail("playlist", id_for_click.clone(), cx);
             }))
-            .child(cover(&playlist.name, 154.0, p))
+            .child(cover_images(&playlist.images, 1, &playlist.name, 154.0, p))
             .child(
                 div()
                     .flex()
@@ -2139,8 +2400,6 @@ impl SpruceApp {
             .as_ref()
             .map(|profile| profile.name().to_string())
             .unwrap_or_else(|| "there".to_string());
-        let hour = 18; // stable, avoids local time dependency
-        let greeting = if hour < 12 { "Good morning" } else { "Good evening" };
 
         let recent_rows: Vec<AnyElement> = self
             .recent
@@ -2198,7 +2457,7 @@ impl SpruceApp {
                         div()
                             .text_size(px(28.))
                             .font_weight(FontWeight::BOLD)
-                            .child(format!("{greeting}, {name}")),
+                            .child(format!("Good evening, {name}")),
                     )
                     .child(
                         div()
@@ -2414,7 +2673,7 @@ impl SpruceApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_detail("artist", id_for_click.clone(), cx);
                                     }))
-                                    .child(cover(&artist.name, 120.0, p))
+                                    .child(cover_images(&artist.images, 1, &artist.name, 120.0, p))
                                     .child(
                                         div()
                                             .text_size(px(13.))
@@ -2466,7 +2725,7 @@ impl SpruceApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_detail("album", id_for_click.clone(), cx);
                                     }))
-                                    .child(cover(&album.name, 154.0, p))
+                                    .child(cover_images(&album.images, 1, &album.name, 154.0, p))
                                     .child(
                                         div()
                                             .text_size(px(13.))
@@ -2647,7 +2906,7 @@ impl SpruceApp {
             .flex()
             .items_end()
             .gap(px(22.))
-            .child(cover(&detail.title, cover_size, p))
+            .child(cover_image(detail.image.as_deref(), &detail.title, cover_size, p))
             .child(
                 div()
                     .flex()
@@ -2782,6 +3041,7 @@ impl SpruceApp {
                         "loading-pulse",
                         Animation::new(Duration::from_millis(700))
                             .repeat()
+                            .with_max_fps(30.0)
                             .with_easing(ease_in_out),
                         |el, delta| el.opacity(0.3 + 0.7 * delta),
                     ),
@@ -2809,7 +3069,9 @@ impl SpruceApp {
                 div().p(px(padding)).w_full().child(
                     div().child(body).with_animation(
                         "content-transition",
-                        Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
+                        Animation::new(Duration::from_millis(260))
+                            .with_max_fps(60.0)
+                            .with_easing(ease_out_quint()),
                         |el, delta| el.opacity(delta),
                     ),
                 ),
@@ -2837,6 +3099,7 @@ impl SpruceApp {
             0.0
         };
         let entity = cx.entity();
+        let dragging = self.progress_drag.is_some();
         div()
             .w_full()
             .h(px(16.))
@@ -2885,17 +3148,70 @@ impl SpruceApp {
                             transparent_black(),
                             Default::default(),
                         ));
-                        let entity = entity.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, _, _, cx| {
-                            if bounds.contains(&event.position) {
-                                let fraction = ((event.position.x - bounds.left())
-                                    / bounds.size.width)
-                                    .clamp(0.0, 1.0);
-                                let _ = entity.update(cx, |this, cx| {
-                                    this.seek_fraction(fraction, cx);
-                                });
+                        let down_entity = entity.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture
+                                || event.button != MouseButton::Left
+                                || !bounds.contains(&event.position)
+                            {
+                                return;
                             }
+                            let fraction = fraction_from_x(
+                                bounds.left(),
+                                bounds.size.width,
+                                event.position.x,
+                            );
+                            let _ = down_entity.update(cx, |this, cx| {
+                                this.begin_progress_drag(
+                                    fraction,
+                                    bounds.left(),
+                                    bounds.size.width,
+                                    cx,
+                                );
+                            });
                         });
+                        if dragging {
+                            let move_entity = entity.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Capture {
+                                    return;
+                                }
+                                let _ = move_entity.update(cx, |this, cx| {
+                                    let Some(drag) = this.progress_drag else {
+                                        return;
+                                    };
+                                    let fraction = fraction_from_x(
+                                        drag.left,
+                                        drag.width,
+                                        event.position.x,
+                                    );
+                                    if event.dragging() {
+                                        this.update_progress_drag(fraction, cx);
+                                    } else {
+                                        this.finish_progress_drag(Some(fraction), cx);
+                                    }
+                                });
+                            });
+                            let up_entity = entity.clone();
+                            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Capture
+                                    || event.button != MouseButton::Left
+                                {
+                                    return;
+                                }
+                                let _ = up_entity.update(cx, |this, cx| {
+                                    let Some(drag) = this.progress_drag else {
+                                        return;
+                                    };
+                                    let fraction = fraction_from_x(
+                                        drag.left,
+                                        drag.width,
+                                        event.position.x,
+                                    );
+                                    this.finish_progress_drag(Some(fraction), cx);
+                                });
+                            });
+                        }
                     },
                 )
                 .w_full()
@@ -2908,6 +3224,7 @@ impl SpruceApp {
         let p = self.palette;
         let fraction = (self.volume as f32 / 100.0).clamp(0.0, 1.0);
         let entity = cx.entity();
+        let dragging = self.volume_drag.is_some();
         div()
             .w(px(92.))
             .h(px(16.))
@@ -2956,17 +3273,71 @@ impl SpruceApp {
                             transparent_black(),
                             Default::default(),
                         ));
-                        let entity = entity.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, _, _, cx| {
-                            if bounds.contains(&event.position) {
-                                let fraction = ((event.position.x - bounds.left())
-                                    / bounds.size.width)
-                                    .clamp(0.0, 1.0);
-                                let _ = entity.update(cx, |this, cx| {
-                                    this.set_volume_fraction(fraction, cx);
-                                });
+                        let down_entity = entity.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture
+                                || event.button != MouseButton::Left
+                                || !bounds.contains(&event.position)
+                            {
+                                return;
                             }
+                            let fraction = fraction_from_x(
+                                bounds.left(),
+                                bounds.size.width,
+                                event.position.x,
+                            );
+                            let volume = volume_from_fraction(fraction);
+                            let _ = down_entity.update(cx, |this, cx| {
+                                this.begin_volume_drag(
+                                    volume,
+                                    bounds.left(),
+                                    bounds.size.width,
+                                    cx,
+                                );
+                            });
                         });
+                        if dragging {
+                            let move_entity = entity.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Capture {
+                                    return;
+                                }
+                                let _ = move_entity.update(cx, |this, cx| {
+                                    let Some(drag) = this.volume_drag else {
+                                        return;
+                                    };
+                                    let fraction = fraction_from_x(
+                                        drag.left,
+                                        drag.width,
+                                        event.position.x,
+                                    );
+                                    if event.dragging() {
+                                        this.update_volume_drag(fraction, cx);
+                                    } else {
+                                        this.finish_volume_drag(Some(fraction), cx);
+                                    }
+                                });
+                            });
+                            let up_entity = entity.clone();
+                            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Capture
+                                    || event.button != MouseButton::Left
+                                {
+                                    return;
+                                }
+                                let _ = up_entity.update(cx, |this, cx| {
+                                    let Some(drag) = this.volume_drag else {
+                                        return;
+                                    };
+                                    let fraction = fraction_from_x(
+                                        drag.left,
+                                        drag.width,
+                                        event.position.x,
+                                    );
+                                    this.finish_volume_drag(Some(fraction), cx);
+                                });
+                            });
+                        }
                     },
                 )
                 .w_full()
@@ -3168,7 +3539,7 @@ impl SpruceApp {
                 .gap(px(12.))
                 .flex_1()
                 .min_w(px(0.))
-                .child(cover(&track.name, 52.0, p))
+                .child(track_cover(track, 52.0, p))
                 .child(
                     div()
                         .flex()
@@ -3969,7 +4340,6 @@ impl SpruceApp {
             .child(drawer_body);
 
         let os = self.drawer_seq;
-        let p2 = p;
         div()
             .absolute()
             .top(px(0.))
@@ -3991,11 +4361,10 @@ impl SpruceApp {
                 panel
                     .with_animation(
                         format!("drawer-in-{}", os),
-                        Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
-                        |el, delta| {
-                            let _ = p2;
-                            el.opacity(delta).ml(px((1.0 - delta) * 36.0))
-                        },
+                        Animation::new(Duration::from_millis(240))
+                            .with_max_fps(60.0)
+                            .with_easing(ease_out_quint()),
+                        |el, delta| el.opacity(delta).ml(px((1.0 - delta) * 36.0)),
                     ),
             )
             .into_any_element()
@@ -4037,7 +4406,9 @@ impl SpruceApp {
                 )
                 .with_animation(
                     format!("toast-anim-{}", self.toast_seq),
-                    Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                    Animation::new(Duration::from_millis(220))
+                        .with_max_fps(60.0)
+                        .with_easing(ease_out_quint()),
                     |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 8.0)),
                 )
                 .into_any_element(),
@@ -4099,7 +4470,7 @@ impl SpruceApp {
 impl Render for SpruceApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let root = div()
+        div()
             .size_full()
             .relative()
             .bg(p.bg)
@@ -4109,9 +4480,50 @@ impl Render for SpruceApp {
                 self.shell_view(cx)
             } else {
                 self.login_view(cx)
-            });
-        root
+            })
     }
+}
+
+fn cover_image(url: Option<&str>, seed: &str, size_px: f32, p: Palette) -> AnyElement {
+    let url = url.map(str::trim).filter(|url| !url.is_empty());
+    let Some(url) = url else {
+        return cover(seed, size_px, p).into_any_element();
+    };
+    let fallback_seed = seed.to_string();
+    let loading_seed = seed.to_string();
+    div()
+        .size(px(size_px))
+        .flex_none()
+        .rounded(px(p.radius_sm))
+        .overflow_hidden()
+        .child(
+            img(url.to_string())
+                .size(px(size_px))
+                .rounded(px(p.radius_sm))
+                .object_fit(ObjectFit::Cover)
+                .with_loading(move || cover(&loading_seed, size_px, p).into_any_element())
+                .with_fallback(move || cover(&fallback_seed, size_px, p).into_any_element()),
+        )
+        .into_any_element()
+}
+
+fn cover_images(
+    images: &[Image],
+    preferred: usize,
+    seed: &str,
+    size_px: f32,
+    p: Palette,
+) -> AnyElement {
+    let url = pick_image(images, preferred);
+    cover_image(url.as_deref(), seed, size_px, p)
+}
+
+fn track_cover(track: &Track, size_px: f32, p: Palette) -> AnyElement {
+    let url = track
+        .album
+        .as_ref()
+        .and_then(|album| pick_image(&album.images, 1));
+    cover_image(url.as_deref(), &track.name, size_px, p)
 }
 
 fn cover(seed: &str, size_px: f32, p: Palette) -> Div {

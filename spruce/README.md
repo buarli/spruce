@@ -16,7 +16,12 @@ local caching, CSS parsing and the Soloist local playback process.
 - Playlist, album, artist and Liked Songs pages with back/forward navigation.
 - Playback controls through Spotify Connect: play/pause, previous/next, seek,
   shuffle, repeat, volume/mute, and device transfer. Playback plays on an active
-  Spotify device, including the embedded **Spruce** local device.
+  Spotify device, including the embedded **Spruce** local device. The progress
+  and volume sliders support click-and-drag scrubbing with throttled API
+  updates.
+- Real Spotify artwork for playlists, albums, artists, tracks and the current
+  player, fetched through GPUI's HTTP client and cached; gradient tiles are used
+  as fallback when artwork is missing or unavailable.
 - Animated GPUI interface with a slide-in **Themes & CSS** drawer.
 - Theme system:
   - `~/.config/spruce/themes/*.css` — full themes.
@@ -24,7 +29,7 @@ local caching, CSS parsing and the Soloist local playback process.
   - Built-in **System24 Spotify** theme (black/grey TUI style + Spotify green,
     JetBrains Mono) and **Default** theme.
   - CSS variables are parsed into the UI palette (`--bg`, `--panel`, `--text`,
-    `--accent`, `--radius`, `--compact`, `--mono`, and friends).
+    `--accent`, `--radius`, and friends).
   - Expand, edit or add CSS files, then press **Reload CSS** in the drawer.
 
 ## Build and run
@@ -98,6 +103,7 @@ spruce/
 │   │   └── local.rs      # Embedded Soloist local playback manager
 │   └── ui/
 │       ├── app.rs        # SpruceApp GPUI view, views, drawer, player
+│       ├── http_client.rs # reqwest-backed GPUI HTTP client for artwork
 │       ├── input.rs      # Single-line text input element
 │       └── theme.rs      # CSS variable -> palette parser
 ├── assets/

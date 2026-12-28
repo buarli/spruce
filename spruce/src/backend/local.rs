@@ -342,12 +342,7 @@ impl Drop for LocalPlayer {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        self.kill_child();
     }
 }
 

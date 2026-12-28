@@ -45,6 +45,7 @@ pub struct Backend {
     pub config_dir: PathBuf,
     pub http: reqwest::blocking::Client,
     token: Mutex<Option<Token>>,
+    refresh_lock: Mutex<()>,
     pub local: Arc<LocalPlayer>,
     cache_path: PathBuf,
     detail_dir: PathBuf,
@@ -74,6 +75,7 @@ impl Backend {
             config_dir,
             http,
             token: Mutex::new(token),
+            refresh_lock: Mutex::new(()),
             local,
             detail_dir,
             details: Mutex::new(HashMap::new()),
@@ -242,7 +244,22 @@ impl Backend {
         if !force && current.expires_at > now_secs() + 45 {
             return Ok(current.access_token);
         }
-        let refreshed = self.refresh_token(&current)?;
+        // Home data and cover requests can run concurrently, so serialize token
+        // refreshes and reuse a token another thread has already renewed.
+        let _refresh_guard = self
+            .refresh_lock
+            .lock()
+            .map_err(|_| "Session lock failed.".to_string())?;
+        let latest = {
+            let guard = self.token.lock().map_err(|_| "Session lock failed.".to_string())?;
+            guard.clone().ok_or_else(|| "Not signed in.".to_string())?
+        };
+        if latest.access_token != current.access_token
+            || (!force && latest.expires_at > now_secs() + 45)
+        {
+            return Ok(latest.access_token);
+        }
+        let refreshed = self.refresh_token(&latest)?;
         let access = refreshed.access_token.clone();
         let mut guard = self.token.lock().map_err(|_| "Session lock failed.".to_string())?;
         *guard = Some(refreshed);
@@ -295,7 +312,7 @@ impl Backend {
     pub fn playlists(&self) -> Result<Vec<Playlist>, String> {
         let value = self.api(
             "GET",
-            "/me/playlists?limit=50&fields=items(id,name,uri,description,owner(display_name),images,items(total))",
+            "/me/playlists?limit=50&fields=items(id,name,uri,owner(display_name),images,items(total))",
             None,
         )?;
         Ok(value
@@ -333,15 +350,20 @@ impl Backend {
     }
 
     pub fn fetch_home(&self) -> Result<HomeData, String> {
-        let profile = self.profile()?;
-        let playlists = self.playlists().unwrap_or_default();
-        let recently_played = self.recently_played().unwrap_or_default();
-        let playback = self.playback().ok().flatten();
-        Ok(HomeData {
-            profile: Some(profile),
-            playlists,
-            recently_played,
-            playback,
+        std::thread::scope(|scope| {
+            let profile = scope.spawn(|| self.profile());
+            let playlists = scope.spawn(|| self.playlists().unwrap_or_default());
+            let recently_played = scope.spawn(|| self.recently_played().unwrap_or_default());
+            let playback = scope.spawn(|| self.playback().ok().flatten());
+            let profile = profile
+                .join()
+                .map_err(|_| "Could not load your Spotify profile.".to_string())??;
+            Ok(HomeData {
+                profile: Some(profile),
+                playlists: playlists.join().unwrap_or_default(),
+                recently_played: recently_played.join().unwrap_or_default(),
+                playback: playback.join().unwrap_or(None),
+            })
         })
     }
 
@@ -395,11 +417,9 @@ impl Backend {
                     kind: "liked".to_string(),
                     id: String::new(),
                     title: "Liked Songs".to_string(),
-                    eyebrow: "Collection".to_string(),
                     subtitle: format!("{count} songs in your collection"),
                     image: None,
                     context_uri: None,
-                    total_tracks: count as u64,
                     tracks,
                 })
             }
@@ -428,7 +448,6 @@ impl Backend {
                     kind: "playlist".to_string(),
                     id: id.to_string(),
                     title: playlist.name,
-                    eyebrow: "Playlist".to_string(),
                     subtitle: format!("{} · {} songs", playlist.owner, total_tracks),
                     image: pick_image(&playlist.images, 1),
                     context_uri: Some(if playlist.uri.is_empty() {
@@ -436,7 +455,6 @@ impl Backend {
                     } else {
                         playlist.uri
                     }),
-                    total_tracks,
                     tracks,
                 })
             }
@@ -466,7 +484,6 @@ impl Backend {
                     kind: "album".to_string(),
                     id: id.to_string(),
                     title: album.name.clone(),
-                    eyebrow: "Album".to_string(),
                     subtitle: format!("{artists} · {year} · {total_tracks} songs"),
                     image: pick_image(&album.images, 1),
                     context_uri: Some(if album.uri.is_empty() {
@@ -474,7 +491,6 @@ impl Backend {
                     } else {
                         album.uri
                     }),
-                    total_tracks,
                     tracks,
                 })
             }
@@ -497,16 +513,13 @@ impl Backend {
                     }
                     subtitle.push_str(&format!("{} followers", artist.followers));
                 }
-                let total_tracks = tracks.len() as u64;
                 Ok(DetailData {
                     kind: "artist".to_string(),
                     id: id.to_string(),
                     title: artist.name.clone(),
-                    eyebrow: "Artist".to_string(),
                     subtitle,
                     image: pick_image(&artist.images, 1),
                     context_uri: Some(format!("spotify:artist:{id}")),
-                    total_tracks,
                     tracks,
                 })
             }

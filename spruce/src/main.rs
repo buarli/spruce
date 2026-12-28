@@ -1,15 +1,21 @@
 mod backend;
 mod ui;
 
+use std::sync::Arc;
+
 use gpui::{prelude::*, px, size, App, Bounds, WindowBounds, WindowOptions};
 use gpui_platform::application;
 
 use ui::app::SpruceApp;
+use ui::http_client::ReqwestHttpClient;
 use ui::input::key_bindings;
 
 fn main() {
     env_logger::init();
-    application().with_quit_mode(gpui::QuitMode::LastWindowClosed).run(
+    application()
+        .with_http_client(Arc::new(ReqwestHttpClient::new()))
+        .with_quit_mode(gpui::QuitMode::LastWindowClosed)
+        .run(
         |cx: &mut App| {
             cx.bind_keys(key_bindings());
             let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);

@@ -56,7 +56,6 @@ pub struct Playlist {
     pub id: String,
     pub name: String,
     pub uri: String,
-    pub description: String,
     pub owner: String,
     pub images: Vec<Image>,
     pub total_tracks: u64,
@@ -87,7 +86,6 @@ pub struct Device {
     pub kind: String,
     pub is_active: bool,
     pub volume_percent: Option<u32>,
-    pub supports_volume: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -113,11 +111,9 @@ pub struct DetailData {
     pub kind: String,
     pub id: String,
     pub title: String,
-    pub eyebrow: String,
     pub subtitle: String,
     pub image: Option<String>,
     pub context_uri: Option<String>,
-    pub total_tracks: u64,
     pub tracks: Vec<Track>,
 }
 
@@ -181,10 +177,16 @@ pub fn images(value: &Value) -> Vec<Image> {
 
 pub fn pick_image(images: &[Image], preferred: usize) -> Option<String> {
     if images.is_empty() {
-        None
-    } else {
-        Some(images[preferred.min(images.len() - 1)].url.clone())
+        return None;
     }
+    let index = preferred.min(images.len() - 1);
+    if !images[index].url.trim().is_empty() {
+        return Some(images[index].url.clone());
+    }
+    images
+        .iter()
+        .find(|image| !image.url.trim().is_empty())
+        .map(|image| image.url.clone())
 }
 
 pub fn id(value: &Value) -> String {
@@ -290,7 +292,6 @@ pub fn parse_playlist(value: &Value) -> Option<Playlist> {
         id: id(value),
         name,
         uri: text(value, "uri"),
-        description: text(value, "description"),
         owner: value
             .get("owner")
             .map(|owner| text(owner, "display_name"))
@@ -326,10 +327,6 @@ pub fn parse_device(value: &Value) -> Option<Device> {
             .get("volume_percent")
             .and_then(Value::as_u64)
             .map(|value| value as u32),
-        supports_volume: value
-            .get("supports_volume")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
     })
 }
 
