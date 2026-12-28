@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -117,6 +118,7 @@ pub struct SpruceApp {
     last_playback_poll: Instant,
     playback_poll_interval_secs: u64,
     playback_restored: bool,
+    restore_guard_cancel: Arc<AtomicBool>,
     pairing_notice_shown: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -269,12 +271,20 @@ impl SpruceApp {
             last_playback_poll: Instant::now() - Duration::from_secs(60),
             playback_poll_interval_secs: PLAYBACK_POLL_SECS,
             playback_restored,
+            restore_guard_cancel: Arc::new(AtomicBool::new(false)),
             pairing_notice_shown: false,
             _subscriptions: vec![subscription, login_subscription, key_subscription],
         };
 
         if logged_in {
             app.start_ticker(cx);
+            if app.playback_restored {
+                // Persist the paused snapshot right away so a crash or SIGTERM
+                // before the next tick doesn't leave cache.json marked playing.
+                let snapshot = app.cache_snapshot();
+                app.backend.save_cache(&snapshot);
+                app.start_restore_guard(cx);
+            }
             app.refresh_home(cx);
             if let Some(pb) = &app.playback {
                 if let Some(device) = &pb.device {
@@ -344,6 +354,65 @@ impl SpruceApp {
             }
         })
         .detach();
+    }
+
+    fn clear_playback_restored(&mut self) {
+        self.playback_restored = false;
+        self.restore_guard_cancel.store(true, Ordering::Release);
+    }
+
+    fn start_restore_guard(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let cancel = self.restore_guard_cancel.clone();
+        Self::spawn_bg(
+            cx,
+            move || {
+                let start_deadline = Instant::now() + Duration::from_secs(15);
+                while !backend.local_status().running {
+                    if cancel.load(Ordering::Acquire) || Instant::now() >= start_deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                // Soloist can receive a delayed play command from Spotify after
+                // reconnecting. Wait for that window, then keep the local
+                // device paused if it auto-resumed the saved track.
+                std::thread::sleep(Duration::from_millis(3000));
+                let check_until = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < check_until {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match backend.playback() {
+                        Ok(Some(playback)) => {
+                            let local_id = backend.local_status().device_id;
+                            let is_local = playback
+                                .device
+                                .as_ref()
+                                .is_some_and(|device| device.id == local_id);
+                            if playback.is_playing {
+                                if !is_local {
+                                    return;
+                                }
+                                if cancel.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                match backend.pause() {
+                                    Ok(()) => return,
+                                    Err(error) if error.contains("rate limiting") => return,
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) if error.contains("rate limiting") => return,
+                        Err(_) => {}
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            },
+            |_this, _result, _cx| {},
+        );
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -564,7 +633,7 @@ impl SpruceApp {
                 this.playlists.clear();
                 this.recent.clear();
                 this.playback = None;
-                this.playback_restored = false;
+                this.clear_playback_restored();
                 this.devices.clear();
                 this.search_results = SearchResults::default();
                 this.search_query = String::new();
@@ -919,7 +988,7 @@ impl SpruceApp {
         } else if let Some(playback) = self.playback.as_mut() {
             playback.is_playing = true;
         }
-        self.playback_restored = false;
+        self.clear_playback_restored();
         self.last_playback_poll = Instant::now();
         self.save_cache(cx);
         cx.notify();
@@ -1069,16 +1138,23 @@ impl SpruceApp {
             } else {
                 json!({})
             };
-            self.playback_restored = false;
+            self.clear_playback_restored();
             if let Some(pb) = self.playback.as_mut() {
                 pb.is_playing = true;
             }
             self.save_cache(cx);
             cx.notify();
             let (preferred, active) = self.preferred_and_active();
+            let volume = self.volume;
             Self::spawn_bg(
                 cx,
-                move || backend.play(preferred.as_deref(), active.as_deref(), body),
+                move || {
+                    let result = backend.play(preferred.as_deref(), active.as_deref(), body);
+                    if result.is_ok() && restored {
+                        let _ = backend.set_volume(volume);
+                    }
+                    result
+                },
                 |this, result, cx| {
                     if let Err(error) = result {
                         this.set_toast(error, true);
@@ -1094,7 +1170,7 @@ impl SpruceApp {
     where
         F: FnOnce(&Backend) -> Result<(), String> + Send + 'static,
     {
-        self.playback_restored = false;
+        self.clear_playback_restored();
         let backend = self.backend.clone();
         Self::spawn_bg(
             cx,
@@ -1298,6 +1374,9 @@ impl SpruceApp {
 
     fn send_volume(&mut self, volume: u32, cx: &mut Context<Self>) {
         let volume = volume.min(100);
+        if self.playback_restored {
+            return;
+        }
         if let Some(in_flight) = self.volume_in_flight {
             self.volume_queued = if in_flight == volume { None } else { Some(volume) };
             return;
@@ -1387,6 +1466,7 @@ impl SpruceApp {
         if drag.last_requested_volume != volume {
             self.send_volume(volume, cx);
         }
+        self.save_cache(cx);
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {

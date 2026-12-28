@@ -572,31 +572,79 @@ impl Backend {
         body: Value,
     ) -> Result<(), String> {
         let local = self.local.status();
-        let device_id = if let Some(id) = preferred_device.filter(|id| !id.is_empty()) {
-            Some(id.to_string())
-        } else if local.running {
-            Some(local.device_id)
-        } else {
-            active_device.filter(|id| !id.is_empty()).map(ToOwned::to_owned)
-        };
-        let path = match &device_id {
-            Some(id) => format!("/me/player/play?device_id={}", encode_component(id)),
-            None => "/me/player/play".to_string(),
-        };
-        match self.api("PUT", &path, Some(&body)) {
-            Ok(_) => Ok(()),
-            Err(error) if error.contains("No active device") => {
-                let devices = self.devices().unwrap_or_default();
-                let fallback = devices
-                    .iter()
-                    .find(|device| device.is_active)
-                    .or_else(|| devices.first())
-                    .ok_or(error)?;
-                let path = format!("/me/player/play?device_id={}", encode_component(&fallback.id));
-                self.api("PUT", &path, Some(&body)).map(|_| ())
+        let selected = preferred_device
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| local.running.then(|| local.device_id.clone()))
+            .or_else(|| active_device.filter(|id| !id.is_empty()).map(ToOwned::to_owned));
+        let play_path = |device_id: Option<&str>| match device_id {
+            Some(id) if !id.is_empty() => {
+                format!("/me/player/play?device_id={}", encode_component(id))
             }
-            Err(error) => Err(error),
+            _ => "/me/player/play".to_string(),
+        };
+        let first_error = match self.api("PUT", &play_path(selected.as_deref()), Some(&body)) {
+            Ok(_) => return Ok(()),
+            Err(error) => error,
+        };
+        if !is_retryable_play_error(&first_error) {
+            return Err(first_error);
         }
+
+        // The target device is listed but idle/inactive. Wake it up by
+        // transferring playback to it, then retry the play command. Spotify
+        // can take a moment to expose the freshly activated Connect device, so
+        // retry briefly before falling back to other listed devices.
+        let devices = self.devices().unwrap_or_default();
+        let mut candidates: Vec<String> = Vec::new();
+        let mut add_candidate = |id: &str| {
+            if !id.is_empty() && !candidates.iter().any(|existing| existing == id) {
+                candidates.push(id.to_string());
+            }
+        };
+        if let Some(id) = selected.as_deref() {
+            if devices.iter().any(|device| device.id == id)
+                || (local.running && id == local.device_id)
+            {
+                add_candidate(id);
+            }
+        }
+        if local.running {
+            add_candidate(&local.device_id);
+        }
+        for device in devices.iter().filter(|device| device.is_active) {
+            add_candidate(&device.id);
+        }
+        for device in &devices {
+            add_candidate(&device.id);
+        }
+
+        let mut last_error = first_error;
+        for candidate in candidates {
+            let _ = self.transfer(&candidate);
+            let attempts = if local.running && candidate == local.device_id {
+                20
+            } else {
+                8
+            };
+            for attempt in 0..attempts {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                match self.api("PUT", &play_path(Some(&candidate)), Some(&body)) {
+                    Ok(_) => return Ok(()),
+                    Err(error) if is_retryable_play_error(&error) => {
+                        last_error = error;
+                    }
+                    Err(error) if error.contains("rate limiting") => return Err(error),
+                    Err(error) => {
+                        last_error = error;
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_error)
     }
 
     pub fn pause(&self) -> Result<(), String> {
@@ -728,6 +776,10 @@ fn parse_token_response(text: &str, previous: Option<&Token>) -> Result<Token, S
             .or_else(|| previous.and_then(|token| token.refresh_token.clone())),
         expires_at: now_secs().saturating_add(parsed.expires_in),
     })
+}
+
+fn is_retryable_play_error(error: &str) -> bool {
+    error.contains("No active device") || error.contains("Device not found")
 }
 
 fn interpret_response(response: reqwest::blocking::Response) -> Result<Value, String> {

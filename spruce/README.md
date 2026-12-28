@@ -24,7 +24,9 @@ local caching, CSS parsing and the Soloist local playback process.
   as fallback when artwork is missing or unavailable.
 - On launch, the player restores the last played track paused at the saved
   position; playback progress is persisted while playing and when pausing or
-  seeking, and pressing Play resumes that track from the saved position.
+  seeking. If Spotify auto-resumes the embedded local device on reconnect,
+  Spruce pauses it again, and pressing Play wakes the device if needed and
+  resumes that track from the saved position.
 - Animated GPUI interface with a slide-in **Themes & CSS** drawer.
 - Theme system:
   - `~/.config/spruce/themes/*.css` — full themes.
