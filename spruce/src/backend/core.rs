@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -23,7 +23,7 @@ pub const RATE_LIMIT_PREFIX: &str = "Spotify is rate limiting requests";
 /// Synthetic playback context used for the Liked Songs collection, which
 /// Spotify's playback endpoint does not accept as a `context_uri`.
 pub const LIKED_CONTEXT: &str = "spruce:liked";
-const SCOPES: &str = "user-read-private user-read-email user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private user-library-read user-read-recently-played streaming";
+const SCOPES: &str = "user-read-private user-read-email user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private user-library-read user-read-recently-played user-top-read user-follow-read streaming";
 const MAX_API_ATTEMPTS: u32 = 4;
 const RETRY_BASE_DELAY_MS: u64 = 200;
 
@@ -206,6 +206,8 @@ impl Backend {
         cache.playlists.clear();
         cache.recently_played.clear();
         cache.dismissed_recent.clear();
+        cache.recommended_playlists.clear();
+        cache.favourite_artists.clear();
         cache.playback = None;
         self.save_cache(&cache);
         if let Ok(mut details) = self.details.lock() {
@@ -445,16 +447,247 @@ impl Backend {
             let playlists = scope.spawn(|| self.playlists().unwrap_or_default());
             let recently_played = scope.spawn(|| self.recently_played().unwrap_or_default());
             let playback = scope.spawn(|| self.playback().ok().flatten());
+            let favourites = scope.spawn(|| self.favourite_artists().unwrap_or_default());
             let profile = profile
                 .join()
                 .map_err(|_| "Could not load your Spotify profile.".to_string())??;
+            let playlists = playlists.join().unwrap_or_default();
+            let recently_played = recently_played.join().unwrap_or_default();
+            let playback = playback.join().unwrap_or(None);
+            let favourite_artists = favourites.join().unwrap_or_default();
+            let recommended_playlists =
+                self.recommended_playlists(&favourite_artists, &recently_played, &playlists);
             Ok(HomeData {
                 profile: Some(profile),
-                playlists: playlists.join().unwrap_or_default(),
-                recently_played: recently_played.join().unwrap_or_default(),
-                playback: playback.join().unwrap_or(None),
+                playlists,
+                recently_played,
+                playback,
+                recommended_playlists,
+                favourite_artists,
             })
         })
+    }
+
+    /// Finds artists the listener follows or listens to most. New logins
+    /// grant `user-follow-read`/`user-top-read`; older sessions without those
+    /// scopes fall back to artists ranked from liked songs and saved albums.
+    pub fn favourite_artists(&self) -> Result<Vec<Artist>, String> {
+        if let Ok(value) = self.api("GET", "/me/following?type=artist&limit=50", None) {
+            let artists = value
+                .pointer("/artists/items")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().map(parse_artist).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let artists = dedupe_artists(artists, Some(8));
+            if !artists.is_empty() {
+                return Ok(artists);
+            }
+        }
+        if let Ok(value) = self.api(
+            "GET",
+            "/me/top/artists?limit=8&time_range=medium_term",
+            None,
+        ) {
+            let artists = value
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().map(parse_artist).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let artists = dedupe_artists(artists, Some(8));
+            if !artists.is_empty() {
+                return Ok(artists);
+            }
+        }
+
+        let (liked, albums) = std::thread::scope(|scope| {
+            let liked = scope.spawn(|| self.api("GET", "/me/tracks?limit=50", None));
+            let albums = scope.spawn(|| self.api("GET", "/me/albums?limit=50", None));
+            (
+                liked.join().ok().and_then(Result::ok),
+                albums.join().ok().and_then(Result::ok),
+            )
+        });
+        let liked_tracks: Vec<Track> = liked
+            .as_ref()
+            .and_then(|value| value.get("items"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|entry| entry.get("track").and_then(parse_track))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let saved_albums: Vec<Album> = albums
+            .as_ref()
+            .and_then(|value| value.get("items"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|entry| entry.get("album"))
+                    .map(parse_album)
+                    .filter(|album| !album.name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut ranked = rank_artists_from_library(&liked_tracks, &saved_albums, 8);
+        if ranked.is_empty() {
+            let recent = self.recently_played().unwrap_or_default();
+            ranked = rank_artists_from_library(&recent, &[], 8);
+        }
+        if ranked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let enriched: Vec<Artist> = std::thread::scope(|scope| {
+            let handles: Vec<_> = ranked
+                .into_iter()
+                .map(|artist| {
+                    let original = artist.clone();
+                    scope.spawn(move || {
+                        if original.id.is_empty() {
+                            return original;
+                        }
+                        match self.api(
+                            "GET",
+                            &format!("/artists/{}", encode_component(&original.id)),
+                            None,
+                        ) {
+                            Ok(value) => {
+                                let mut detail = parse_artist(&value);
+                                if detail.name.trim().is_empty() {
+                                    detail.name = original.name;
+                                }
+                                if detail.id.is_empty() {
+                                    detail.id = original.id;
+                                }
+                                detail
+                            }
+                            Err(_) => original,
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        });
+        Ok(dedupe_artists(enriched, Some(8)))
+    }
+
+    /// Builds a playlist shelf from searches for the listener's top artists.
+    /// Spotify's editorial/recommendation endpoints are unavailable to many
+    /// apps, so this uses the open catalog search with taste-based seeds.
+    pub fn recommended_playlists(
+        &self,
+        favourites: &[Artist],
+        recent: &[Track],
+        own_playlists: &[Playlist],
+    ) -> Vec<Playlist> {
+        let own_ids: HashSet<String> = own_playlists
+            .iter()
+            .filter(|playlist| !playlist.id.is_empty())
+            .map(|playlist| playlist.id.clone())
+            .collect();
+        fn push_seed(seeds: &mut Vec<String>, name: &str) {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || seeds.iter().any(|seed| seed.eq_ignore_ascii_case(trimmed)) {
+                return;
+            }
+            seeds.push(trimmed.to_string());
+        }
+        let mut seeds: Vec<String> = Vec::new();
+        for artist in favourites.iter().take(4) {
+            push_seed(&mut seeds, &artist.name);
+        }
+        if seeds.is_empty() {
+            'recent_seeds: for track in recent {
+                for artist in &track.artists {
+                    push_seed(&mut seeds, &artist.name);
+                    if seeds.len() >= 4 {
+                        break 'recent_seeds;
+                    }
+                }
+            }
+        }
+        if seeds.is_empty() {
+            return Vec::new();
+        }
+
+        let searched: Vec<(String, Value)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = seeds
+                .iter()
+                .map(|seed| {
+                    let seed = seed.clone();
+                    let path = format!(
+                        "/search?q={}&type=playlist&limit=6",
+                        encode_component(&seed)
+                    );
+                    let backend = self;
+                    let handle = scope.spawn(move || backend.api("GET", &path, None));
+                    (seed, handle)
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|(seed, handle)| {
+                    let value = handle.join().ok().and_then(Result::ok).unwrap_or(Value::Null);
+                    (seed, value)
+                })
+                .collect()
+        });
+
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut recommended: Vec<Playlist> = Vec::new();
+        for (seed, value) in searched {
+            let items = value
+                .pointer("/playlists/items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let candidates: Vec<(Playlist, String)> = items
+                .iter()
+                .filter_map(|entry| {
+                    let playlist = parse_playlist(entry)?;
+                    if playlist.id.is_empty() || own_ids.contains(&playlist.id) {
+                        return None;
+                    }
+                    Some((playlist, text(entry, "description")))
+                })
+                .collect();
+            let matched: Vec<(Playlist, String)> = candidates
+                .iter()
+                .filter(|(playlist, description)| {
+                    playlist_matches_artist(&playlist.name, description, &seed)
+                })
+                .cloned()
+                .collect();
+            // Prefer titles/descriptions that actually mention the artist.
+            // If search finds no direct match, keep its top result as a
+            // genre-level suggestion instead of showing nothing.
+            let picked_candidates = if matched.is_empty() {
+                candidates.into_iter().take(1).collect::<Vec<_>>()
+            } else {
+                matched
+            };
+            let mut picked = 0usize;
+            for (playlist, _) in picked_candidates {
+                if !seen.insert(playlist.id.clone()) {
+                    continue;
+                }
+                recommended.push(playlist);
+                picked += 1;
+                if picked >= 3 || recommended.len() >= 8 {
+                    break;
+                }
+            }
+            if recommended.len() >= 8 {
+                break;
+            }
+        }
+        recommended.truncate(8);
+        recommended
     }
 
     pub fn search(&self, query: &str) -> Result<SearchResults, String> {
@@ -602,11 +835,41 @@ impl Backend {
                 let top = self
                     .api("GET", &format!("/artists/{}/top-tracks?market=from_token", encode_component(id)), None)
                     .unwrap_or(Value::Null);
-                let tracks: Vec<Track> = top
+                let mut tracks: Vec<Track> = top
                     .get("tracks")
                     .and_then(Value::as_array)
                     .map(|items| items.iter().filter_map(parse_track).collect())
                     .unwrap_or_default();
+                if tracks.is_empty() && !artist.name.trim().is_empty() {
+                    let query = encode_component(artist.name.trim());
+                    let search = self
+                        .api(
+                            "GET",
+                            &format!("/search?q={query}&type=track&limit=20"),
+                            None,
+                        )
+                        .unwrap_or(Value::Null);
+                    let searched: Vec<Track> = search
+                        .pointer("/tracks/items")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(parse_track)
+                                .filter(|track| {
+                                    track.artists.iter().any(|candidate| {
+                                        (!artist.id.is_empty() && candidate.id == artist.id)
+                                            || candidate
+                                                .name
+                                                .trim()
+                                                .eq_ignore_ascii_case(artist.name.trim())
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    tracks = dedupe_tracks(searched, Some(10));
+                }
                 let mut subtitle = artist.genres.iter().take(4).cloned().collect::<Vec<_>>().join(" · ");
                 if artist.followers > 0 {
                     if !subtitle.is_empty() {

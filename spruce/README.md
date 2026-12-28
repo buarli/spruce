@@ -32,6 +32,14 @@ local caching, CSS parsing and the Soloist local playback process.
   button or track menu) or **Clear all** the whole section. Dismissals are
   stored locally because Spotify's Web API has no recently-played delete
   endpoint; replaying a hidden song makes it eligible again.
+- **Recommended playlists and favourite artists**: each has its own Home
+  section and sidebar page. Favourite artists come from followed/top artists
+  when those scopes are available, otherwise they are ranked from liked songs,
+  saved albums and listening history. Recommended playlists match those artists
+  against Spotify's catalog. Both lists are cached locally.
+- **Hide discovery**: **Settings → Content** has toggles for
+  **Show recommendations** and **Show favourite artists**, persisted across
+  restarts. Hiding them removes their Home sections, sidebar entries and pages.
 - **Context-aware skip**: when Spotify's queue is empty, pressing Skip advances
   to the next song in the playlist, album, artist, or Liked Songs collection
   that is currently playing (wrapping at the end when repeat-context is on).
@@ -54,7 +62,8 @@ local caching, CSS parsing and the Soloist local playback process.
   resumes that track from the saved position. Cache writes run silently in the
   background to avoid UI repaint stalls, and detail-page **Reload** bypasses
   cached playlist/album data.
-- Animated GPUI interface with a slide-in **Themes & CSS** drawer.
+- Animated GPUI interface with a slide-in **Settings** drawer for content
+  toggles, themes, snippets and local playback.
 - Theme system:
   - `~/.config/spruce/themes/*.css` — full themes.
   - `~/.config/spruce/snippets/*.css` — small add-ons you can toggle.
@@ -109,7 +118,7 @@ binary is downloaded from Spotify's CDN on first use and stored under
 `~/.local/share/spruce/soloist/`.
 
 To enable it, add your personal Soloist key (from
-<https://developer.spotify.com/dashboard/soloist>) in **Themes & CSS → Local
+<https://developer.spotify.com/dashboard/soloist>) in **Settings → Local
 playback**, or save it to `~/.config/spruce/soloist-key` (`0600`). On first
 launch, Soloist waits for pairing: open the Spotify desktop app, sign in to the
 same account, and choose **Spruce** under **Connect → Devices**. The session is

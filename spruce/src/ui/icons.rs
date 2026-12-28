@@ -70,6 +70,12 @@ const DISC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height
 
 const CHECK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>"##;
 
+const SPARKLES: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.7 4.3L18 9l-4.3 1.7L12 15l-1.7-4.3L6 9l4.3-1.7L12 3Z"/><path d="M19 14l.9 2.1L22 17l-2.1.9L19 20l-.9-2.1L16 17l2.1-.9L19 14Z"/><path d="M5 15l.7 1.8L7.5 18l-1.8.7L5 20.5l-.7-1.8L2.5 18l1.8-.7L5 15Z"/></svg>"##;
+
+const STAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 14.9 9 21.5 9.8 16.6 14.3 17.9 20.8 12 17.4 6.1 20.8 7.4 14.3 2.5 9.8 9.1 9 12 3"/></svg>"##;
+
+const SETTINGS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2.5" fill="#fff"/><circle cx="15" cy="12" r="2.5" fill="#fff"/><circle cx="8" cy="18" r="2.5" fill="#fff"/></svg>"##;
+
 /// Every icon shipped by the UI.
 ///
 /// Each variant maps to a static, monochrome SVG document rendered through
@@ -135,12 +141,18 @@ pub enum Icon {
     Disc,
     /// Tick mark; confirmation or selected state.
     Check,
+    /// Sparkle cluster; recommended content.
+    Sparkles,
+    /// Outlined star; favourite artists.
+    Star,
+    /// Horizontal sliders; settings and customization.
+    Settings,
 }
 
 impl Icon {
     /// All icon variants, in stable declaration order.
     #[allow(dead_code)]
-    pub const ALL: [Icon; 29] = [
+    pub const ALL: [Icon; 32] = [
         Icon::Play,
         Icon::Pause,
         Icon::SkipPrevious,
@@ -170,6 +182,9 @@ impl Icon {
         Icon::Music,
         Icon::Disc,
         Icon::Check,
+        Icon::Sparkles,
+        Icon::Star,
+        Icon::Settings,
     ];
 
     /// Returns the static SVG document bytes for this icon.
@@ -208,6 +223,9 @@ impl Icon {
             Icon::Music => MUSIC.as_bytes(),
             Icon::Disc => DISC.as_bytes(),
             Icon::Check => CHECK.as_bytes(),
+            Icon::Sparkles => SPARKLES.as_bytes(),
+            Icon::Star => STAR.as_bytes(),
+            Icon::Settings => SETTINGS.as_bytes(),
         }
     }
 }
@@ -297,7 +315,7 @@ mod tests {
 
     #[test]
     fn all_listing_matches_icon_count() {
-        assert_eq!(Icon::ALL.len(), 29);
+        assert_eq!(Icon::ALL.len(), 32);
         let unique: HashSet<Icon> = Icon::ALL.iter().copied().collect();
         assert_eq!(unique.len(), Icon::ALL.len());
     }

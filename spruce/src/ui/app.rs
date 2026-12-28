@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 
 use crate::backend::{
     dedupe_tracks, mpris::{MprisCommand, MprisService, MprisState},
-    pick_image, Backend, CacheData, CssFile, DetailData, Device, Image, LocalStatus, Playback,
-    Playlist, Profile, QueueData, SearchResults, Track, LIKED_CONTEXT,
+    pick_image, Artist, Backend, CacheData, CssFile, DetailData, Device, Image, LocalStatus,
+    Playback, Playlist, Profile, QueueData, SearchResults, Track, LIKED_CONTEXT,
 };
 use crate::ui::icons::{self, Icon};
 use crate::ui::input::{InputEvent, TextInput};
@@ -27,6 +27,8 @@ enum View {
     Search,
     Library,
     Queue,
+    Recommendations,
+    Artists,
     Detail { kind: String, id: String },
 }
 
@@ -110,6 +112,8 @@ pub struct SpruceApp {
     playlists: Vec<Playlist>,
     recent: Vec<Track>,
     dismissed_recent: HashSet<String>,
+    recommended_playlists: Vec<Playlist>,
+    favourite_artists: Vec<Artist>,
     queue: QueueData,
     queue_loading: bool,
     queue_epoch: u64,
@@ -141,6 +145,8 @@ pub struct SpruceApp {
     enabled_snippets: HashSet<String>,
     theme_hashes: Vec<(String, Palette)>,
     preferred_device_id: Option<String>,
+    show_recommendations: bool,
+    show_favourites: bool,
     drawer_open: bool,
     drawer_seq: u64,
     device_menu_open: bool,
@@ -268,6 +274,18 @@ impl SpruceApp {
         } else {
             Vec::new()
         };
+        let recommended_playlists = if logged_in {
+            cache.recommended_playlists.clone()
+        } else {
+            Vec::new()
+        };
+        let favourite_artists = if logged_in {
+            cache.favourite_artists.clone()
+        } else {
+            Vec::new()
+        };
+        let show_recommendations = cache.show_recommendations;
+        let show_favourites = cache.show_favourites;
         let mut playback = if logged_in { cache.playback.clone() } else { None };
         let initial_play_context = playback
             .as_ref()
@@ -306,6 +324,8 @@ impl SpruceApp {
             playlists,
             recent,
             dismissed_recent,
+            recommended_playlists,
+            favourite_artists,
             queue: QueueData::default(),
             queue_loading: false,
             queue_epoch: 0,
@@ -332,6 +352,8 @@ impl SpruceApp {
             enabled_snippets,
             theme_hashes,
             preferred_device_id: selected_device,
+            show_recommendations,
+            show_favourites,
             drawer_open: false,
             drawer_seq: 0,
             device_menu_open: false,
@@ -877,7 +899,33 @@ impl SpruceApp {
                 keys.sort();
                 keys
             },
+            recommended_playlists: self.recommended_playlists.clone(),
+            favourite_artists: self.favourite_artists.clone(),
+            show_recommendations: self.show_recommendations,
+            show_favourites: self.show_favourites,
         }
+    }
+
+    fn toggle_show_recommendations(&mut self, cx: &mut Context<Self>) {
+        self.show_recommendations = !self.show_recommendations;
+        if !self.show_recommendations && self.view == View::Recommendations {
+            self.view = View::Home;
+            self.history = vec![View::Home];
+            self.history_index = 0;
+        }
+        self.save_cache(cx);
+        cx.notify();
+    }
+
+    fn toggle_show_favourites(&mut self, cx: &mut Context<Self>) {
+        self.show_favourites = !self.show_favourites;
+        if !self.show_favourites && self.view == View::Artists {
+            self.view = View::Home;
+            self.history = vec![View::Home];
+            self.history_index = 0;
+        }
+        self.save_cache(cx);
+        cx.notify();
     }
 
     fn save_cache(&self, cx: &mut Context<Self>) {
@@ -951,6 +999,8 @@ impl SpruceApp {
                 this.playlists.clear();
                 this.recent.clear();
                 this.dismissed_recent.clear();
+                this.recommended_playlists.clear();
+                this.favourite_artists.clear();
                 this.playback = None;
                 this.play_context_uri = None;
                 this.clear_playback_restored();
@@ -1012,6 +1062,8 @@ impl SpruceApp {
                         this.playlists = home.playlists;
                         this.recent = home.recently_played;
                         this.retain_visible_recent();
+                        this.recommended_playlists = home.recommended_playlists;
+                        this.favourite_artists = home.favourite_artists;
                         let live_playback = home.playback;
                         if this.playback_restored {
                             let local_resumed = live_playback.as_ref().is_some_and(|pb| {
@@ -3053,6 +3105,30 @@ impl SpruceApp {
                 this.open_detail("liked", "", cx);
             },
         );
+        let nav_recommendations = self.show_recommendations.then(|| {
+            nav_item(
+                "nav-recommendations",
+                "Recommended",
+                Icon::Sparkles,
+                self.view == View::Recommendations,
+                cx,
+                |this, cx| {
+                    this.navigate(View::Recommendations, cx);
+                },
+            )
+        });
+        let nav_artists = self.show_favourites.then(|| {
+            nav_item(
+                "nav-artists",
+                "Favourite artists",
+                Icon::Star,
+                self.view == View::Artists,
+                cx,
+                |this, cx| {
+                    this.navigate(View::Artists, cx);
+                },
+            )
+        });
 
         let playlists = &self.playlists;
         let current_detail = match &self.view {
@@ -3194,6 +3270,8 @@ impl SpruceApp {
             .child(nav_library)
             .child(nav_queue)
             .child(nav_liked)
+            .when_some(nav_recommendations, |el, item| el.child(item))
+            .when_some(nav_artists, |el, item| el.child(item))
             .child(
                 div()
                     .flex()
@@ -3252,7 +3330,7 @@ impl SpruceApp {
                                 div()
                                     .text_size(px(10.))
                                     .text_color(p.dim)
-                                    .child("Themes"),
+                                    .child("Settings"),
                             ),
                     ),
             )
@@ -3413,8 +3491,8 @@ impl SpruceApp {
                     .cursor_pointer()
                     .text_size(px(12.))
                     .text_color(p.secondary)
-                    .child(icons::icon(Icon::Disc, 14.0, p.secondary))
-                    .child("Themes & CSS")
+                    .child(icons::icon(Icon::Settings, 14.0, p.secondary))
+                    .child("Settings")
                     .on_click(cx.listener(|this, _, _, cx| this.open_drawer(cx))),
             )
             .child(
@@ -3512,6 +3590,120 @@ impl SpruceApp {
                     .text_size(px(11.5))
                     .text_color(p.dim)
                     .child(subtitle.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn empty_panel(&self, icon: Icon, title: &str, detail: &str) -> AnyElement {
+        let p = self.palette;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .p(px(18.))
+            .rounded(px(p.radius))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.outline)
+            .child(
+                div()
+                    .size(px(42.))
+                    .rounded_full()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.outline)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icons::icon(icon, 19.0, p.accent)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.secondary)
+                            .child(detail.to_string()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn toggle_row(
+        &self,
+        id: &'static str,
+        title: &str,
+        description: &str,
+        on: bool,
+        cx: &mut Context<Self>,
+        action: fn(&mut SpruceApp, &mut Context<SpruceApp>),
+    ) -> AnyElement {
+        let p = self.palette;
+        div()
+            .id(id)
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(10.))
+            .py(px(9.))
+            .rounded(px(p.radius_sm))
+            .bg(p.surface)
+            .hover(|style| style.bg(p.surface_hover))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                action(this, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.text)
+                            .child(title.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.dim)
+                            .child(description.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(34.))
+                    .h(px(18.))
+                    .p(px(2.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(if on { p.accent } else { p.surface_active })
+                    .flex()
+                    .items_center()
+                    .when(on, |el| el.justify_end())
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .rounded_full()
+                            .bg(if on { p.on_accent } else { p.secondary }),
+                    ),
             )
             .into_any_element()
     }
@@ -3820,6 +4012,93 @@ impl SpruceApp {
                     .iter()
                     .map(|playlist| self.playlist_card(playlist, cx)),
             )
+            .into_any_element()
+    }
+
+    fn artist_card(&self, artist: &Artist, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let id = artist.id.clone();
+        let subtitle = if !artist.genres.is_empty() {
+            artist
+                .genres
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ")
+        } else if artist.followers > 0 {
+            format!("{} followers", artist.followers)
+        } else {
+            "Artist".to_string()
+        };
+        div()
+            .id(format!("artist-card-{}", artist.key()))
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .p(px(12.))
+            .rounded(px(p.radius))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.outline)
+            .when(!id.is_empty(), |el| {
+                el.hover(|style| style.bg(p.surface_hover).border_color(p.accent.opacity(0.6)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_detail("artist", id.clone(), cx);
+                    }))
+            })
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .aspect_square()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.outline)
+                    .child(cover_images_fill(&artist.images, 1, &artist.name, p)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_ellipsis()
+                            .child(artist.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .text_size(px(11.))
+                            .text_color(p.dim)
+                            .text_ellipsis()
+                            .child(subtitle),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn artist_grid(&self, artists: &[Artist], cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .grid()
+            .grid_cols(4)
+            .gap(px(14.))
+            .w_full()
+            .children(artists.iter().map(|artist| self.artist_card(artist, cx)))
             .into_any_element()
     }
 
@@ -4141,7 +4420,7 @@ impl SpruceApp {
             format!("{} unique tracks you've played recently", recent_count)
         };
 
-        div()
+        let mut content = div()
             .flex()
             .flex_col()
             .gap(px(26.))
@@ -4226,7 +4505,227 @@ impl SpruceApp {
                             }),
                     )
                     .child(playlist_section),
+            );
+
+        if self.show_recommendations {
+            let preview = &self.recommended_playlists
+                [..self.recommended_playlists.len().min(4)];
+            let body = if self.recommended_playlists.is_empty() {
+                if self.home_loading {
+                    self.empty_panel(
+                        Icon::Sparkles,
+                        "Finding playlists for you…",
+                        "Matching your favourite artists with public playlists.",
+                    )
+                } else {
+                    self.empty_panel(
+                        Icon::Sparkles,
+                        "No recommendations yet",
+                        "Like or listen to a few artists, then press Refresh.",
+                    )
+                }
+            } else {
+                self.playlist_grid(preview, cx)
+            };
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(self.section_header(
+                                "Recommended playlists",
+                                "Picked for you from your favourite artists",
+                            ))
+                            .when(!self.recommended_playlists.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .id("home-view-recommendations")
+                                        .h(px(28.))
+                                        .px(px(11.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(5.))
+                                        .rounded(px(p.radius_sm))
+                                        .hover(|style| style.bg(p.surface_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.secondary)
+                                        .child("View all")
+                                        .child(icons::icon(Icon::ArrowRight, 12.0, p.secondary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate(View::Recommendations, cx)
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(body),
+            );
+        }
+
+        if self.show_favourites {
+            let preview = &self.favourite_artists[..self.favourite_artists.len().min(4)];
+            let body = if self.favourite_artists.is_empty() {
+                if self.home_loading {
+                    self.empty_panel(
+                        Icon::Star,
+                        "Finding your favourite artists…",
+                        "Ranking artists from your library and listening.",
+                    )
+                } else {
+                    self.empty_panel(
+                        Icon::Star,
+                        "No favourite artists yet",
+                        "Like songs or save albums, then press Refresh.",
+                    )
+                }
+            } else {
+                self.artist_grid(preview, cx)
+            };
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(self.section_header(
+                                "Favourite artists",
+                                "Artists you follow and listen to most",
+                            ))
+                            .when(!self.favourite_artists.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .id("home-view-artists")
+                                        .h(px(28.))
+                                        .px(px(11.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(5.))
+                                        .rounded(px(p.radius_sm))
+                                        .hover(|style| style.bg(p.surface_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.secondary)
+                                        .child("View all")
+                                        .child(icons::icon(Icon::ArrowRight, 12.0, p.secondary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate(View::Artists, cx)
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(body),
+            );
+        }
+
+        content.into_any_element()
+    }
+
+    fn recommendations_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.accent)
+                    .child("FOR YOU"),
             )
+            .child(
+                div()
+                    .text_size(px(26.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Recommended playlists"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(p.secondary)
+                    .child("Public playlists picked to match your favourite artists."),
+            );
+        let body = if self.recommended_playlists.is_empty() {
+            if self.home_loading {
+                self.loading_block("Finding playlists for you…")
+            } else {
+                self.empty_panel(
+                    Icon::Sparkles,
+                    "No recommendations yet",
+                    "Like or listen to a few artists, then press Refresh.",
+                )
+            }
+        } else {
+            self.playlist_grid(&self.recommended_playlists, cx)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn artists_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.accent)
+                    .child("FOR YOU"),
+            )
+            .child(
+                div()
+                    .text_size(px(26.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Favourite artists"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(p.secondary)
+                    .child("Artists from the music you follow, like, and listen to."),
+            );
+        let body = if self.favourite_artists.is_empty() {
+            if self.home_loading {
+                self.loading_block("Finding your favourite artists…")
+            } else {
+                self.empty_panel(
+                    Icon::Star,
+                    "No favourite artists yet",
+                    "Like songs or save albums, then press Refresh.",
+                )
+            }
+        } else {
+            self.artist_grid(&self.favourite_artists, cx)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(header)
+            .child(body)
             .into_any_element()
     }
 
@@ -5024,6 +5523,8 @@ impl SpruceApp {
             View::Search => self.search_view(cx),
             View::Library => self.library_view(cx),
             View::Queue => self.queue_view(cx),
+            View::Recommendations => self.recommendations_view(cx),
+            View::Artists => self.artists_view(cx),
             View::Detail { .. } => self.detail_view(cx),
         };
         let p = self.palette;
@@ -6296,6 +6797,54 @@ impl SpruceApp {
                 div()
                     .flex()
                     .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .child("CONTENT"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Home & navigation"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.dim)
+                            .child("Choose which discovery sections appear in Spruce."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(self.toggle_row(
+                        "toggle-recommendations",
+                        "Show recommendations",
+                        "Recommended playlists on Home and in the sidebar.",
+                        self.show_recommendations,
+                        cx,
+                        |this, cx| this.toggle_show_recommendations(cx),
+                    ))
+                    .child(self.toggle_row(
+                        "toggle-favourites",
+                        "Show favourite artists",
+                        "Favourite artists on Home and in the sidebar.",
+                        self.show_favourites,
+                        cx,
+                        |this, cx| this.toggle_show_favourites(cx),
+                    )),
+            )
+            .child(div().w_full().h(px(1.)).bg(p.outline))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
                     .gap(px(8.))
                     .child(
                         div()
@@ -6493,7 +7042,7 @@ impl SpruceApp {
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Themes & CSS"),
+                            .child("Settings"),
                     )
                     .child(
                         div()
@@ -6525,7 +7074,7 @@ impl SpruceApp {
                     .absolute()
                     .top(px(0.))
                     .left(px(0.))
-                    .right(px(0.))
+                    .right(px(420.))
                     .bottom(px(0.))
                     .bg(rgba(0x00000080))
                     .on_click(cx.listener(|this, _, _, cx| this.close_drawer(cx))),

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -13,6 +15,17 @@ pub struct Artist {
     pub images: Vec<Image>,
     pub genres: Vec<String>,
     pub followers: u64,
+}
+
+impl Artist {
+    /// Stable identity used to deduplicate artists across lists and caches.
+    pub fn key(&self) -> String {
+        if !self.id.is_empty() {
+            self.id.clone()
+        } else {
+            format!("name:{}", self.name.trim().to_lowercase())
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -60,11 +73,137 @@ impl Track {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Keeps the first occurrence of each artist while preserving order.
+pub fn dedupe_artists(
+    artists: impl IntoIterator<Item = Artist>,
+    limit: Option<usize>,
+) -> Vec<Artist> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = Vec::new();
+    for artist in artists {
+        if artist.name.trim().is_empty() && artist.id.trim().is_empty() {
+            continue;
+        }
+        if !seen.insert(artist.key()) {
+            continue;
+        }
+        unique.push(artist);
+        if limit.is_some_and(|limit| unique.len() >= limit) {
+            break;
+        }
+    }
+    unique
+}
+
+/// Ranks artists from liked tracks and saved albums by how often they appear.
+/// Liked tracks carry double weight so favourites outrank one-off album
+/// features. The order is deterministic: score first, then first appearance.
+pub fn rank_artists_from_library(
+    liked: &[Track],
+    albums: &[Album],
+    limit: usize,
+) -> Vec<Artist> {
+    let mut scores: HashMap<String, usize> = HashMap::new();
+    let mut artists: HashMap<String, Artist> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut add = |artist: &Artist, weight: usize| {
+        if artist.name.trim().is_empty() && artist.id.trim().is_empty() {
+            return;
+        }
+        let key = artist.key();
+        if !scores.contains_key(&key) {
+            order.push(key.clone());
+            artists.insert(key.clone(), artist.clone());
+        }
+        *scores.entry(key).or_insert(0) += weight;
+    };
+    for track in liked {
+        for artist in &track.artists {
+            add(artist, 2);
+        }
+    }
+    for album in albums {
+        for artist in &album.artists {
+            add(artist, 1);
+        }
+    }
+    let mut ranked: Vec<(usize, usize, Artist)> = order
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, key)| {
+            let artist = artists.remove(&key)?;
+            let score = *scores.get(&key).unwrap_or(&0);
+            Some((score, index, artist))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, artist)| artist)
+        .collect()
+}
+
+fn contains_bounded(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(position) = haystack[start..].find(needle) {
+        let index = start + position;
+        let before = haystack[..index].chars().next_back();
+        let after = haystack[index + needle.len()..].chars().next();
+        let before_ok = before.is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = after.is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = index + needle.len().max(1);
+    }
+    false
+}
+
+/// Returns true when a playlist title or description mentions the artist.
+/// The complete artist name is matched first, then significant words such as
+/// "Tobu" in "Tobu Playlist" while ignoring short filler words.
+pub fn playlist_matches_artist(name: &str, description: &str, artist_name: &str) -> bool {
+    let artist = artist_name.trim().to_lowercase();
+    if artist.is_empty() {
+        return false;
+    }
+    let haystack = format!("{name} {description}").to_lowercase();
+    if contains_bounded(&haystack, &artist) {
+        return true;
+    }
+    let tokens: Vec<String> = artist
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| token.len() >= 3)
+        .filter(|token| {
+            !matches!(
+                *token,
+                "the" | "and" | "for" | "with" | "from" | "feat" | "featuring"
+            )
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .collect();
+    tokens
+        .iter()
+        .all(|token| words.iter().any(|word| word == token))
+}
+
 /// Keeps the first occurrence of each track while preserving playlist order.
 pub fn dedupe_tracks(
     tracks: impl IntoIterator<Item = Track>,
     limit: Option<usize>,
 ) -> Vec<Track> {
+    // Track identity is URI-first so reordered lists still collapse repeats.
     let mut seen = std::collections::HashSet::new();
     let mut unique = Vec::new();
     for track in tracks {
@@ -160,6 +299,10 @@ pub struct HomeData {
     pub playlists: Vec<Playlist>,
     pub recently_played: Vec<Track>,
     pub playback: Option<Playback>,
+    #[serde(default)]
+    pub recommended_playlists: Vec<Playlist>,
+    #[serde(default)]
+    pub favourite_artists: Vec<Artist>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -174,6 +317,14 @@ pub struct CacheData {
     /// Tracks hidden from Jump back in (recently played) locally.
     #[serde(default)]
     pub dismissed_recent: Vec<String>,
+    #[serde(default)]
+    pub recommended_playlists: Vec<Playlist>,
+    #[serde(default)]
+    pub favourite_artists: Vec<Artist>,
+    #[serde(default = "default_true")]
+    pub show_recommendations: bool,
+    #[serde(default = "default_true")]
+    pub show_favourites: bool,
 }
 
 impl Default for CacheData {
@@ -187,6 +338,10 @@ impl Default for CacheData {
             enabled_snippets: Vec::new(),
             preferred_device_id: None,
             dismissed_recent: Vec::new(),
+            recommended_playlists: Vec::new(),
+            favourite_artists: Vec::new(),
+            show_recommendations: true,
+            show_favourites: true,
         }
     }
 }
@@ -537,6 +692,10 @@ mod tests {
         }))
         .expect("older cache without dismissed_recent");
         assert!(old_cache.dismissed_recent.is_empty());
+        assert!(old_cache.recommended_playlists.is_empty());
+        assert!(old_cache.favourite_artists.is_empty());
+        assert!(old_cache.show_recommendations);
+        assert!(old_cache.show_favourites);
     }
 
     #[test]
@@ -563,5 +722,75 @@ mod tests {
         assert_eq!(limited.len(), 2);
         assert_eq!(limited[0].id, "a");
         assert_eq!(limited[1].id, "b");
+    }
+
+    #[test]
+    fn ranks_and_dedupes_favourite_artists() {
+        let artist = |id: &str, name: &str| Artist {
+            id: id.to_string(),
+            name: name.to_string(),
+            ..Artist::default()
+        };
+        let track = |artists: Vec<Artist>| Track {
+            artists,
+            ..Track::default()
+        };
+        let album = |artists: Vec<Artist>| Album {
+            artists,
+            ..Album::default()
+        };
+        let liked = vec![
+            track(vec![artist("a1", "Alpha"), artist("a2", "Beta")]),
+            track(vec![artist("a1", "Alpha")]),
+            track(vec![artist("a3", "Gamma")]),
+        ];
+        let albums = vec![
+            album(vec![artist("a2", "Beta")]),
+            album(vec![artist("a1", "Alpha")]),
+            album(vec![artist("a4", "Delta")]),
+        ];
+        let ranked = rank_artists_from_library(&liked, &albums, 3);
+        let names: Vec<&str> = ranked.iter().map(|artist| artist.name.as_str()).collect();
+        assert_eq!(names, ["Alpha", "Beta", "Gamma"]);
+
+        let deduped = dedupe_artists(
+            vec![
+                artist("a1", "Alpha"),
+                Artist {
+                    id: String::new(),
+                    name: "Solo".to_string(),
+                    ..Artist::default()
+                },
+                Artist {
+                    id: String::new(),
+                    name: "solo".to_string(),
+                    ..Artist::default()
+                },
+            ],
+            None,
+        );
+        assert_eq!(deduped.len(), 2);
+    }
+
+    #[test]
+    fn matches_playlist_titles_to_artists() {
+        assert!(playlist_matches_artist("Tobu Playlist", "", "Tobu"));
+        assert!(playlist_matches_artist(
+            "THE BEAT GARDEN全曲",
+            "",
+            "THE BEAT GARDEN"
+        ));
+        assert!(playlist_matches_artist(
+            "All Attack on Titan openings",
+            "Featuring Linked Horizon",
+            "Linked Horizon"
+        ));
+        assert!(playlist_matches_artist("Aimer essentials", "", "Aimer"));
+        assert!(!playlist_matches_artist(
+            "Valorant/Radiant aimers playlist",
+            "",
+            "Aimer"
+        ));
+        assert!(!playlist_matches_artist("Random mix", "", ""));
     }
 }
