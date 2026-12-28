@@ -1,13 +1,15 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    Render, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point,
-    prelude::*, px, relative, Rgba,
+    actions, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, Render, SharedString, Style, TextRun, UTF16Selection,
+    UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, Rgba,
 };
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::ui::icons::{self, Icon};
 
 actions!(
     text_input,
@@ -30,6 +32,7 @@ actions!(
 
 pub enum InputEvent {
     Submit(String),
+    Cleared,
 }
 
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -72,6 +75,8 @@ pub struct TextInput {
     pub radius: f32,
     pub height: f32,
     pub text_size: f32,
+    leading_icon: Option<Icon>,
+    clear_button: bool,
 }
 
 impl TextInput {
@@ -94,7 +99,17 @@ impl TextInput {
             radius: 6.0,
             height: 38.0,
             text_size: 13.5,
+            leading_icon: None,
+            clear_button: false,
         }
+    }
+
+    pub fn set_leading_icon(&mut self, icon: Option<Icon>) {
+        self.leading_icon = icon;
+    }
+
+    pub fn set_clear_button(&mut self, enabled: bool) {
+        self.clear_button = enabled;
     }
 
     pub fn set_content(&mut self, content: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -212,6 +227,14 @@ impl TextInput {
         if self.is_selecting {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
         }
+    }
+
+    fn clear_clicked(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.set_content("", cx);
+        cx.emit(InputEvent::Cleared);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -639,9 +662,11 @@ impl Element for TextElement {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
+        let show_clear = self.clear_button && !self.content.is_empty();
         div()
             .flex()
             .items_center()
+            .gap(px(8.))
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -664,20 +689,53 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .h(px(self.height))
-            .px_3()
+            .px(px(if self.leading_icon.is_some() { 11. } else { 12. }))
             .rounded(px(self.radius))
             .bg(self.bg)
             .border_1()
             .border_color(if focused { self.accent } else { self.border })
+            .overflow_hidden()
             .line_height(px(self.text_size * 1.45))
             .text_size(px(self.text_size))
             .text_color(self.text_color)
+            .when_some(self.leading_icon, |el, icon| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::icon(icon, 15.0, self.placeholder_color)),
+                )
+            })
             .child(
                 div()
-                    .w_full()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
                     .h(px(self.text_size * 1.45))
                     .child(TextElement { input: cx.entity() }),
             )
+            .when(show_clear, |el| {
+                let clear_bg = self.border;
+                let clear_hover = self.accent;
+                let clear_icon = self.text_color;
+                el.child(
+                    div()
+                        .id("text-input-clear")
+                        .size(px(22.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(clear_bg)
+                        .hover(move |style| style.bg(clear_hover))
+                        .cursor_pointer()
+                        .child(icons::icon(Icon::Close, 11.0, clear_icon))
+                        .on_click(cx.listener(Self::clear_clicked)),
+                )
+            })
     }
 }
 

@@ -36,6 +36,15 @@ pub struct Track {
 }
 
 impl Track {
+    /// Stable identity used to deduplicate tracks across lists and caches.
+    pub fn key(&self) -> String {
+        if !self.uri.is_empty() {
+            self.uri.clone()
+        } else {
+            format!("id:{}", self.id)
+        }
+    }
+
     pub fn artist_line(&self) -> String {
         let names: Vec<&str> = self
             .artists
@@ -49,6 +58,25 @@ impl Track {
             names.join(", ")
         }
     }
+}
+
+/// Keeps the first occurrence of each track while preserving playlist order.
+pub fn dedupe_tracks(
+    tracks: impl IntoIterator<Item = Track>,
+    limit: Option<usize>,
+) -> Vec<Track> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = Vec::new();
+    for track in tracks {
+        if !seen.insert(track.key()) {
+            continue;
+        }
+        unique.push(track);
+        if limit.is_some_and(|limit| unique.len() >= limit) {
+            break;
+        }
+    }
+    unique
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -143,6 +171,9 @@ pub struct CacheData {
     pub selected_theme: String,
     pub enabled_snippets: Vec<String>,
     pub preferred_device_id: Option<String>,
+    /// Tracks hidden from Jump back in (recently played) locally.
+    #[serde(default)]
+    pub dismissed_recent: Vec<String>,
 }
 
 impl Default for CacheData {
@@ -155,6 +186,7 @@ impl Default for CacheData {
             selected_theme: "System24 Spotify".to_string(),
             enabled_snippets: Vec::new(),
             preferred_device_id: None,
+            dismissed_recent: Vec::new(),
         }
     }
 }
@@ -493,5 +525,43 @@ mod tests {
         }))
         .expect("older cache without context");
         assert!(old_cache.context_uri.is_none());
+
+        let old_cache: CacheData = serde_json::from_value(json!({
+            "profile": null,
+            "playlists": [],
+            "recently_played": [],
+            "playback": null,
+            "selected_theme": "System24 Spotify",
+            "enabled_snippets": [],
+            "preferred_device_id": null
+        }))
+        .expect("older cache without dismissed_recent");
+        assert!(old_cache.dismissed_recent.is_empty());
+    }
+
+    #[test]
+    fn deduplicates_tracks_preserving_order_and_limit() {
+        let track = |id: &str, uri: &str| Track {
+            id: id.to_string(),
+            name: format!("Track {id}"),
+            uri: uri.to_string(),
+            ..Track::default()
+        };
+        let tracks = vec![
+            track("a", "spotify:track:a"),
+            track("b", "spotify:track:b"),
+            track("a-repeat", "spotify:track:a"),
+            track("c", ""),
+            track("c", ""),
+            track("d", "spotify:track:d"),
+        ];
+        let unique = dedupe_tracks(tracks.clone(), None);
+        let ids: Vec<&str> = unique.iter().map(|track| track.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "d"]);
+
+        let limited = dedupe_tracks(tracks, Some(2));
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].id, "a");
+        assert_eq!(limited[1].id, "b");
     }
 }

@@ -205,6 +205,7 @@ impl Backend {
         cache.profile = None;
         cache.playlists.clear();
         cache.recently_played.clear();
+        cache.dismissed_recent.clear();
         cache.playback = None;
         self.save_cache(&cache);
         if let Ok(mut details) = self.details.lock() {
@@ -391,17 +392,20 @@ impl Backend {
     }
 
     pub fn recently_played(&self) -> Result<Vec<Track>, String> {
-        let value = self.api("GET", "/me/player/recently-played?limit=12", None)?;
-        Ok(value
+        // Fetch extra entries, deduplicate repeats, then keep the 12 most
+        // recent unique tracks.
+        let value = self.api("GET", "/me/player/recently-played?limit=50", None)?;
+        let tracks = value
             .get("items")
             .and_then(Value::as_array)
             .map(|items| {
                 items
                     .iter()
                     .filter_map(|entry| entry.get("track").and_then(parse_track))
-                    .collect()
+                    .collect::<Vec<_>>()
             })
-            .unwrap_or_default())
+            .unwrap_or_default();
+        Ok(dedupe_tracks(tracks, Some(12)))
     }
 
     pub fn playback(&self) -> Result<Option<Playback>, String> {

@@ -27,6 +27,11 @@ local caching, CSS parsing and the Soloist local playback process.
 - Three-dot / right-click track menus with **Play now**, **Add to queue**,
   **Remove from queue** (queue rows), **Go to artist**, **Go to album**, and
   **Copy song link**.
+- **Jump back in controls**: recently played tracks are deduplicated, so a
+  song played several times only appears once. Remove individual rows (the X
+  button or track menu) or **Clear all** the whole section. Dismissals are
+  stored locally because Spotify's Web API has no recently-played delete
+  endpoint; replaying a hidden song makes it eligible again.
 - **Context-aware skip**: when Spotify's queue is empty, pressing Skip advances
   to the next song in the playlist, album, artist, or Liked Songs collection
   that is currently playing (wrapping at the end when repeat-context is on).

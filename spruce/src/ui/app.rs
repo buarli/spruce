@@ -13,7 +13,7 @@ use gpui::{
 use serde_json::{json, Value};
 
 use crate::backend::{
-    mpris::{MprisCommand, MprisService, MprisState},
+    dedupe_tracks, mpris::{MprisCommand, MprisService, MprisState},
     pick_image, Backend, CacheData, CssFile, DetailData, Device, Image, LocalStatus, Playback,
     Playlist, Profile, QueueData, SearchResults, Track, LIKED_CONTEXT,
 };
@@ -52,6 +52,7 @@ struct TrackMenuState {
     track: Track,
     context_uri: Option<String>,
     queue_index: Option<usize>,
+    from_recent: bool,
     position: Point<Pixels>,
 }
 
@@ -108,6 +109,7 @@ pub struct SpruceApp {
     profile: Option<Profile>,
     playlists: Vec<Playlist>,
     recent: Vec<Track>,
+    dismissed_recent: HashSet<String>,
     queue: QueueData,
     queue_loading: bool,
     queue_epoch: u64,
@@ -207,8 +209,10 @@ impl SpruceApp {
         let search_input = {
             let p = palette;
             cx.new(|cx| {
-                let mut input = TextInput::new("Search songs, albums, artists…", cx);
+                let mut input = TextInput::new("Search songs, albums, artists", cx);
                 input.set_style(p.surface, p.outline, p.text, p.dim, p.accent, p.radius_sm);
+                input.set_leading_icon(Some(Icon::Search));
+                input.set_clear_button(true);
                 input
             })
         };
@@ -222,16 +226,20 @@ impl SpruceApp {
         };
 
         let subscription = cx.subscribe(&search_input, |this, _emitter, event: &InputEvent, cx| {
-            let InputEvent::Submit(query) = event;
-            this.submit_search(query.clone(), cx);
+            match event {
+                InputEvent::Submit(query) => this.submit_search(query.clone(), cx),
+                InputEvent::Cleared => this.clear_search(cx),
+            }
         });
         let login_subscription = cx.subscribe(&client_id_input, |this, _emitter, event: &InputEvent, cx| {
-            let InputEvent::Submit(_) = event;
-            this.start_login(cx);
+            if matches!(event, InputEvent::Submit(_)) {
+                this.start_login(cx);
+            }
         });
         let key_subscription = cx.subscribe(&soloist_key_input, |this, _emitter, event: &InputEvent, cx| {
-            let InputEvent::Submit(_) = event;
-            this.save_soloist_key(cx);
+            if matches!(event, InputEvent::Submit(_)) {
+                this.save_soloist_key(cx);
+            }
         });
 
         let local = backend.local_status();
@@ -243,7 +251,23 @@ impl SpruceApp {
             .collect();
         let profile = if logged_in { cache.profile.clone() } else { None };
         let playlists = if logged_in { cache.playlists.clone() } else { Vec::new() };
-        let recent = if logged_in { cache.recently_played.clone() } else { Vec::new() };
+        let dismissed_recent: HashSet<String> = if logged_in {
+            cache.dismissed_recent.iter().cloned().collect()
+        } else {
+            HashSet::new()
+        };
+        let recent = if logged_in {
+            dedupe_tracks(
+                cache
+                    .recently_played
+                    .iter()
+                    .filter(|track| !dismissed_recent.contains(&track.key()))
+                    .cloned(),
+                Some(12),
+            )
+        } else {
+            Vec::new()
+        };
         let mut playback = if logged_in { cache.playback.clone() } else { None };
         let initial_play_context = playback
             .as_ref()
@@ -281,6 +305,7 @@ impl SpruceApp {
             profile,
             playlists,
             recent,
+            dismissed_recent,
             queue: QueueData::default(),
             queue_loading: false,
             queue_epoch: 0,
@@ -847,6 +872,11 @@ impl SpruceApp {
                 names
             },
             preferred_device_id: self.preferred_device_id.clone(),
+            dismissed_recent: {
+                let mut keys: Vec<String> = self.dismissed_recent.iter().cloned().collect();
+                keys.sort();
+                keys
+            },
         }
     }
 
@@ -920,6 +950,7 @@ impl SpruceApp {
                 this.profile = None;
                 this.playlists.clear();
                 this.recent.clear();
+                this.dismissed_recent.clear();
                 this.playback = None;
                 this.play_context_uri = None;
                 this.clear_playback_restored();
@@ -980,6 +1011,7 @@ impl SpruceApp {
                         }
                         this.playlists = home.playlists;
                         this.recent = home.recently_played;
+                        this.retain_visible_recent();
                         let live_playback = home.playback;
                         if this.playback_restored {
                             let local_resumed = live_playback.as_ref().is_some_and(|pb| {
@@ -1177,6 +1209,11 @@ impl SpruceApp {
             .unwrap_or(false);
         if item_changed {
             let new_item = playback.item.clone();
+            if let Some(track) = new_item.as_ref() {
+                // Playing a dismissed track again from anywhere makes it
+                // eligible to appear in Jump back in after the next refresh.
+                self.dismissed_recent.remove(&track.key());
+            }
             let new_uri = new_item
                 .as_ref()
                 .map(|track| track.uri.clone())
@@ -1256,6 +1293,16 @@ impl SpruceApp {
             self.refresh_queue_soon(Duration::from_millis(350), cx);
         }
         self.sync_mpris();
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        if self.search_query.is_empty() && !self.search_loading {
+            return;
+        }
+        self.search_query.clear();
+        self.search_loading = false;
+        self.search_results = SearchResults::default();
+        cx.notify();
     }
 
     fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
@@ -1433,6 +1480,10 @@ impl SpruceApp {
         let backend = self.backend.clone();
         let previous_playback = self.playback.clone();
         let previous_context = self.play_context_uri.clone();
+        if let Some(track) = optimistic_track.as_ref() {
+            // Replaying a dismissed song makes it eligible for Jump back in again.
+            self.dismissed_recent.remove(&track.key());
+        }
         self.play_context_uri = context_hint;
         self.removed_queue.clear();
         self.queue_epoch = self.queue_epoch.wrapping_add(1);
@@ -1562,6 +1613,39 @@ impl SpruceApp {
         }
         let first = self.recent.first().cloned();
         self.play_body(json!({ "uris": uris }), first, None, cx);
+    }
+
+    fn retain_visible_recent(&mut self) {
+        let dismissed = self.dismissed_recent.clone();
+        self.recent = dedupe_tracks(
+            self.recent
+                .drain(..)
+                .filter(|track| !dismissed.contains(&track.key())),
+            Some(12),
+        );
+    }
+
+    fn remove_recent_track(&mut self, track: Track, cx: &mut Context<Self>) {
+        let key = track.key();
+        let name = track.name.clone();
+        self.dismissed_recent.insert(key.clone());
+        self.recent.retain(|item| item.key() != key);
+        self.save_cache(cx);
+        self.set_toast(format!("Removed “{name}” from Jump back in"), false);
+        cx.notify();
+    }
+
+    fn clear_recent(&mut self, cx: &mut Context<Self>) {
+        if self.recent.is_empty() {
+            return;
+        }
+        for track in &self.recent {
+            self.dismissed_recent.insert(track.key());
+        }
+        self.recent.clear();
+        self.save_cache(cx);
+        self.set_toast("Cleared Jump back in.", false);
+        cx.notify();
     }
 
     fn queue_track(&mut self, track: Track, cx: &mut Context<Self>) {
@@ -2891,6 +2975,8 @@ impl SpruceApp {
                 .py(px(9.))
                 .rounded(px(p.radius_sm))
                 .bg(bg)
+                .border_1()
+                .border_color(if active { p.outline } else { rgba(0x00000000) })
                 .when(!active, |el| el.hover(|style| style.bg(p.surface_hover)))
                 .cursor_pointer()
                 .text_size(px(13.))
@@ -2988,6 +3074,8 @@ impl SpruceApp {
                     .py(px(6.))
                     .rounded(px(p.radius_sm))
                     .bg(if active { p.surface } else { p.panel })
+                    .border_1()
+                    .border_color(if active { p.outline } else { rgba(0x00000000) })
                     .hover(|style| style.bg(p.surface_hover))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3108,13 +3196,25 @@ impl SpruceApp {
             .child(nav_liked)
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .px(px(8.))
-                    .pt(px(12.))
+                    .pt(px(14.))
                     .pb(px(4.))
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.dim)
-                    .child("PLAYLISTS"),
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.dim)
+                            .child("PLAYLISTS"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(p.dim)
+                            .child(format!("{}", self.playlists.len())),
+                    ),
             )
             .child(list)
             .child(
@@ -3262,25 +3362,17 @@ impl SpruceApp {
             .child(
                 div()
                     .flex_1()
-                    .max_w(px(460.))
+                    .max_w(px(560.))
+                    .min_w(px(0.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .size(px(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icons::icon(Icon::Search, 15.0, p.dim)),
-                    )
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.))
                             .child(self.search_input.clone()),
                     ),
             )
-            .child(div().flex_1())
             .child(
                 div()
                     .id("refresh-button")
@@ -3402,11 +3494,34 @@ impl SpruceApp {
             .into_any_element()
     }
 
+    fn section_header(&self, title: &str, subtitle: &str) -> AnyElement {
+        let p = self.palette;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(title.to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.dim)
+                    .child(subtitle.to_string()),
+            )
+            .into_any_element()
+    }
+
     fn track_row(
         &self,
         track: &Track,
         index: Option<usize>,
         context_uri: Option<String>,
+        removable_recent: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
@@ -3471,6 +3586,7 @@ impl SpruceApp {
                     track: menu_track_secondary.clone(),
                     context_uri: menu_context_secondary.clone(),
                     queue_index: None,
+                    from_recent: removable_recent,
                     position: event.position(),
                 });
                 cx.notify();
@@ -3572,6 +3688,26 @@ impl SpruceApp {
                         this.queue_track(queued_track.clone(), cx);
                     })),
             )
+            .when(removable_recent, |el| {
+                let remove_track = track.clone();
+                el.child(
+                    div()
+                        .id(format!("recent-remove-{}-{}", track.id, track.uri))
+                        .size(px(26.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(p.radius_sm))
+                        .hover(move |style| style.bg(p.danger.opacity(0.14)))
+                        .cursor_pointer()
+                        .child(icons::icon(Icon::Close, 13.0, p.danger))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.remove_recent_track(remove_track.clone(), cx);
+                        })),
+                )
+            })
             .child(
                 div()
                     .id(format!(
@@ -3594,6 +3730,7 @@ impl SpruceApp {
                             track: menu_track.clone(),
                             context_uri: menu_context.clone(),
                             queue_index: None,
+                            from_recent: removable_recent,
                             position: event.position(),
                         });
                         cx.notify();
@@ -3608,11 +3745,11 @@ impl SpruceApp {
         let id_for_click = playlist.id.clone();
         div()
             .id(format!("playlist-card-{}", playlist.id))
-            .w(px(176.))
-            .flex_none()
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
-            .gap(px(9.))
+            .gap(px(10.))
             .p(px(10.))
             .rounded(px(p.radius))
             .bg(p.panel)
@@ -3623,7 +3760,30 @@ impl SpruceApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_detail("playlist", id_for_click.clone(), cx);
             }))
-            .child(cover_images(&playlist.images, 1, &playlist.name, 154.0, p))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .aspect_square()
+                    .rounded(px(p.radius_sm))
+                    .overflow_hidden()
+                    .bg(p.surface)
+                    .child(cover_images_fill(&playlist.images, 1, &playlist.name, p))
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(8.))
+                            .bottom(px(8.))
+                            .size(px(30.))
+                            .rounded_full()
+                            .bg(p.accent)
+                            .opacity(0.94)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icons::icon(Icon::Play, 12.0, p.on_accent)),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -3650,22 +3810,16 @@ impl SpruceApp {
     }
 
     fn playlist_grid(&self, playlists: &[Playlist], cx: &mut Context<Self>) -> AnyElement {
-        let rows: Vec<AnyElement> = playlists
-            .chunks(4)
-            .map(|chunk| {
-                div()
-                    .flex()
-                    .gap(px(14.))
-                    .items_start()
-                    .children(chunk.iter().map(|playlist| self.playlist_card(playlist, cx)))
-                    .into_any_element()
-            })
-            .collect();
         div()
-            .flex()
-            .flex_col()
+            .grid()
+            .grid_cols(4)
             .gap(px(14.))
-            .children(rows)
+            .w_full()
+            .children(
+                playlists
+                    .iter()
+                    .map(|playlist| self.playlist_card(playlist, cx)),
+            )
             .into_any_element()
     }
 
@@ -3676,70 +3830,195 @@ impl SpruceApp {
             .as_ref()
             .map(|profile| profile.name().to_string())
             .unwrap_or_else(|| "there".to_string());
+        let recent_count = self.recent.len();
+        let playlist_count = self.playlists.len();
 
         let recent_rows: Vec<AnyElement> = self
             .recent
             .iter()
-            .take(8)
             .enumerate()
-            .map(|(index, track)| self.track_row(track, Some(index), None, cx))
+            .map(|(index, track)| self.track_row(track, Some(index), None, true, cx))
             .collect();
 
         let first_playlists = &self.playlists[..self.playlists.len().min(4)];
         let playlist_section = if self.playlists.is_empty() {
             div()
-                .p(px(16.))
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .p(px(18.))
                 .rounded(px(p.radius))
                 .bg(p.panel)
                 .border_1()
                 .border_color(p.outline)
-                .text_size(px(12.5))
-                .text_color(p.secondary)
-                .child("No playlists yet. Press Refresh, or add a playlist in Spotify first.")
+                .child(
+                    div()
+                        .size(px(40.))
+                        .rounded_full()
+                        .bg(p.surface)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::icon(Icon::ListMusic, 18.0, p.dim)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("No playlists yet"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.secondary)
+                                .child("Press Refresh, or add a playlist in Spotify first."),
+                        ),
+                )
                 .into_any_element()
         } else {
             self.playlist_grid(first_playlists, cx)
+        };
+
+        let chip = |icon: Icon, label: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .px(px(9.))
+                .py(px(4.))
+                .rounded_full()
+                .bg(p.panel.opacity(0.85))
+                .border_1()
+                .border_color(p.outline)
+                .text_size(px(10.5))
+                .text_color(p.secondary)
+                .child(icons::icon(icon, 11.0, p.dim))
+                .child(label)
+        };
+
+        let primary_action = if recent_count == 0 {
+            div()
+                .id("home-find-music")
+                .h(px(40.))
+                .px(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(p.radius_sm))
+                .bg(p.accent)
+                .hover(|style| style.bg(p.accent_hover))
+                .cursor_pointer()
+                .text_color(p.on_accent)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(13.))
+                .gap(px(8.))
+                .child(icons::icon(Icon::Search, 13.0, p.on_accent))
+                .child("Find music")
+                .on_click(cx.listener(|this, _, _, cx| this.navigate(View::Search, cx)))
+                .into_any_element()
+        } else {
+            div()
+                .id("play-recent")
+                .h(px(40.))
+                .px(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(p.radius_sm))
+                .bg(p.accent)
+                .hover(|style| style.bg(p.accent_hover))
+                .cursor_pointer()
+                .text_color(p.on_accent)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(13.))
+                .gap(px(8.))
+                .child(icons::icon(Icon::Play, 13.0, p.on_accent))
+                .child("Play recently played")
+                .on_click(cx.listener(|this, _, _, cx| this.play_recent(cx)))
+                .into_any_element()
         };
 
         let banner = div()
             .relative()
             .overflow_hidden()
             .w_full()
-            .p(px(24.))
+            .p(px(26.))
             .rounded(px(p.radius))
             .bg(linear_gradient(
-                120.,
+                125.,
                 linear_color_stop(p.surface, 0.0),
-                linear_color_stop(p.accent.opacity(0.22), 1.0),
+                linear_color_stop(mix(p.surface, p.accent, 0.2), 1.0),
             ))
             .border_1()
             .border_color(p.outline)
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(20.))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-42.))
+                    .top(px(-92.))
+                    .size(px(260.))
+                    .rounded_full()
+                    .bg(p.accent.opacity(0.08)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right(px(110.))
+                    .bottom(px(-118.))
+                    .size(px(210.))
+                    .rounded_full()
+                    .bg(p.accent.opacity(0.05)),
+            )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(8.))
+                    .min_w(px(0.))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.accent)
-                            .child("HOME"),
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(div().size(px(6.)).rounded_full().bg(p.accent))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent)
+                                    .child("HOME"),
+                            ),
                     )
                     .child(
                         div()
-                            .text_size(px(27.))
+                            .text_size(px(29.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Good evening, {name}")),
+                            .text_ellipsis()
+                            .child(format!("{}, {name}", time_greeting())),
                     )
                     .child(
                         div()
                             .text_size(px(13.))
                             .text_color(p.secondary)
                             .child("Your music, right where you left it."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .pt(px(4.))
+                            .child(chip(Icon::Music, format!("{recent_count} recent")))
+                            .child(chip(Icon::ListMusic, format!("{playlist_count} playlists"))),
                     ),
             )
             .child(
@@ -3747,26 +4026,8 @@ impl SpruceApp {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(
-                        div()
-                            .id("play-recent")
-                            .h(px(40.))
-                            .px(px(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(p.radius_sm))
-                            .bg(p.accent)
-                            .hover(|style| style.bg(p.accent_hover))
-                            .cursor_pointer()
-                            .text_color(p.on_accent)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.))
-                            .gap(px(8.))
-                            .child(icons::icon(Icon::Play, 13.0, p.on_accent))
-                            .child("Play recently played")
-                            .on_click(cx.listener(|this, _, _, cx| this.play_recent(cx))),
-                    )
+                    .flex_none()
+                    .child(primary_action)
                     .child(
                         div()
                             .id("home-refresh")
@@ -3775,48 +4036,197 @@ impl SpruceApp {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(7.))
                             .rounded(px(p.radius_sm))
-                            .bg(p.panel)
+                            .bg(p.panel.opacity(0.9))
                             .border_1()
                             .border_color(p.outline)
                             .hover(|style| style.bg(p.surface_hover))
                             .cursor_pointer()
                             .text_size(px(12.))
                             .text_color(p.secondary)
+                            .child(icons::icon(
+                                Icon::Refresh,
+                                13.0,
+                                if self.home_loading { p.accent } else { p.secondary },
+                            ))
                             .child("Refresh")
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_home(cx))),
                     ),
             );
 
-        let mut content = div()
+        let recent_body = if recent_rows.is_empty() {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .p(px(18.))
+                .rounded(px(p.radius))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.outline)
+                .child(
+                    div()
+                        .size(px(42.))
+                        .rounded_full()
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.outline)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::icon(Icon::Music, 19.0, p.accent)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("No recent tracks"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.secondary)
+                                .child("Play something in Spruce or Spotify and it will show up here."),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("home-empty-search")
+                        .h(px(34.))
+                        .px(px(12.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .rounded(px(p.radius_sm))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.outline)
+                        .hover(|style| style.bg(p.surface_hover))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.secondary)
+                        .child(icons::icon(Icon::Search, 12.0, p.secondary))
+                        .child("Search")
+                        .on_click(cx.listener(|this, _, _, cx| this.navigate(View::Search, cx))),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .p(px(6.))
+                .rounded(px(p.radius))
+                .bg(p.panel.opacity(0.6))
+                .border_1()
+                .border_color(p.outline)
+                .children(recent_rows)
+                .into_any_element()
+        };
+
+        let recent_subtitle = if recent_count == 0 {
+            "Songs you've played recently will show up here".to_string()
+        } else {
+            format!("{} unique tracks you've played recently", recent_count)
+        };
+
+        div()
             .flex()
             .flex_col()
-            .gap(px(24.))
+            .gap(px(26.))
             .child(banner)
-            .child(self.section_title("Jump back in"))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
-                    .children(recent_rows),
-            );
-        if self.recent.is_empty() {
-            content = content.child(
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(self.section_header("Jump back in", &recent_subtitle))
+                            .when(!self.recent.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .id("clear-recent")
+                                        .h(px(28.))
+                                        .px(px(11.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(5.))
+                                        .rounded(px(p.radius_sm))
+                                        .bg(p.panel)
+                                        .border_1()
+                                        .border_color(p.outline)
+                                        .hover(|style| {
+                                            style
+                                                .bg(p.danger.opacity(0.12))
+                                                .border_color(p.danger.opacity(0.5))
+                                        })
+                                        .cursor_pointer()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.secondary)
+                                        .child(icons::icon(Icon::Close, 11.0, p.secondary))
+                                        .child("Clear all")
+                                        .on_click(cx.listener(|this, _, _, cx| this.clear_recent(cx))),
+                                )
+                            }),
+                    )
+                    .child(recent_body),
+            )
+            .child(
                 div()
-                    .p(px(18.))
-                    .rounded(px(p.radius))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.outline)
-                    .text_size(px(12.5))
-                    .text_color(p.secondary)
-                    .child("Nothing in recently played yet. Search for music or open a playlist."),
-            );
-        }
-        content
-            .child(self.section_title("Your playlists"))
-            .child(playlist_section)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(self.section_header("Your playlists", "Pick up where you left off"))
+                            .when(self.playlists.len() > 4, |el| {
+                                el.child(
+                                    div()
+                                        .id("home-view-library")
+                                        .h(px(28.))
+                                        .px(px(11.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(5.))
+                                        .rounded(px(p.radius_sm))
+                                        .hover(|style| style.bg(p.surface_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.secondary)
+                                        .child("View all")
+                                        .child(icons::icon(Icon::ArrowRight, 12.0, p.secondary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate(View::Library, cx)
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(playlist_section),
+            )
             .into_any_element()
     }
 
@@ -3915,7 +4325,7 @@ impl SpruceApp {
                             .tracks
                             .iter()
                             .enumerate()
-                            .map(|(index, track)| self.track_row(track, Some(index), None, cx)),
+                            .map(|(index, track)| self.track_row(track, Some(index), None, false, cx)),
                     ),
             );
         }
@@ -4084,6 +4494,7 @@ impl SpruceApp {
                     track: menu_track_secondary.clone(),
                     context_uri: None,
                     queue_index,
+                    from_recent: false,
                     position: event.position(),
                 });
                 cx.notify();
@@ -4193,6 +4604,7 @@ impl SpruceApp {
                             track: menu_track_click.clone(),
                             context_uri: None,
                             queue_index,
+                            from_recent: false,
                             position: event.position(),
                         });
                         cx.notify();
@@ -4399,7 +4811,7 @@ impl SpruceApp {
                     ),
             )
             .child(liked_card)
-            .child(self.section_title("Playlists"))
+            .child(self.section_header("Playlists", "Your saved mixes and collections"))
             .child(body)
             .into_any_element()
     }
@@ -4544,7 +4956,7 @@ impl SpruceApp {
             .tracks
             .iter()
             .enumerate()
-            .map(|(index, track)| self.track_row(track, Some(index), context_uri.clone(), cx))
+            .map(|(index, track)| self.track_row(track, Some(index), context_uri.clone(), false, cx))
             .collect();
 
         let tracks_section = if tracks.is_empty() {
@@ -5029,6 +5441,19 @@ impl SpruceApp {
             ));
         }
 
+        if menu.from_recent {
+            let recent_track = track.clone();
+            panel = panel.child(item(
+                "menu-remove-recent".to_string(),
+                Icon::Close,
+                "Remove from Jump back in".to_string(),
+                true,
+                Box::new(move |this, cx| {
+                    this.remove_recent_track(recent_track.clone(), cx);
+                }),
+            ));
+        }
+
         let artist = track
             .artists
             .iter()
@@ -5456,7 +5881,11 @@ impl SpruceApp {
             .gap(px(16.))
             .px(px(20.))
             .py(px(12.))
-            .bg(p.panel)
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(p.panel, 0.0),
+                linear_color_stop(p.bg_elevated, 1.0),
+            ))
             .border_t_1()
             .border_color(p.outline)
             .child(div().w(px(196.)).min_w(px(0.)).flex().items_center().child(track_info))
@@ -6273,6 +6702,23 @@ impl Render for SpruceApp {
     }
 }
 
+fn time_greeting() -> &'static str {
+    // SAFETY: `localtime_r` only writes into the provided `tm` buffer and we
+    // check the returned pointer before reading it.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return "Good evening";
+        }
+        match tm.tm_hour {
+            5..=11 => "Good morning",
+            12..=17 => "Good afternoon",
+            _ => "Good evening",
+        }
+    }
+}
+
 fn cover_image(url: Option<&str>, seed: &str, size_px: f32, p: Palette) -> AnyElement {
     let url = url.map(str::trim).filter(|url| !url.is_empty());
     let Some(url) = url else {
@@ -6328,6 +6774,69 @@ fn track_cover(track: &Track, size_px: f32, p: Palette) -> AnyElement {
         .as_ref()
         .and_then(|album| pick_image(&album.images, 1));
     cover_image(url.as_deref(), &track.name, size_px, p)
+}
+
+fn cover_images_fill(
+    images: &[Image],
+    preferred: usize,
+    seed: &str,
+    p: Palette,
+) -> AnyElement {
+    let url = pick_image(images, preferred);
+    let Some(url) = url.map(|url| url.trim().to_string()).filter(|url| !url.is_empty()) else {
+        return cover_fill(seed, p).into_any_element();
+    };
+    let fallback_seed = seed.to_string();
+    let loading_seed = seed.to_string();
+    div()
+        .size_full()
+        .child(
+            img(url)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .with_loading(move || cover_fill(&loading_seed, p).into_any_element())
+                .with_fallback(move || cover_fill(&fallback_seed, p).into_any_element()),
+        )
+        .into_any_element()
+}
+
+fn cover_fill(seed: &str, p: Palette) -> Div {
+    let hash = seed_hash(seed);
+    let r = ((hash >> 16) & 0xff) as f32 / 255.0;
+    let g = ((hash >> 8) & 0xff) as f32 / 255.0;
+    let b = (hash & 0xff) as f32 / 255.0;
+    let raw = Rgba {
+        r: 0.25 + r * 0.45,
+        g: 0.25 + g * 0.45,
+        b: 0.25 + b * 0.45,
+        a: 1.0,
+    };
+    let start = mix(raw, p.accent, 0.25);
+    let end = mix(raw, p.bg, 0.45);
+    let initial = seed
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('S')
+        .to_uppercase()
+        .to_string();
+    div()
+        .size_full()
+        .rounded(px(p.radius_sm))
+        .bg(linear_gradient(
+            135.,
+            linear_color_stop(start, 0.0),
+            linear_color_stop(end, 1.0),
+        ))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_size(px(42.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgba(0xffffffff))
+                .child(initial),
+        )
 }
 
 fn cover(seed: &str, size_px: f32, p: Palette) -> Div {
