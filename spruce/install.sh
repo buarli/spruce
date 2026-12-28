@@ -26,6 +26,8 @@ Exec="${bin_dir}/spruce"
 Icon=spruce
 Terminal=false
 Categories=AudioVideo;Audio;Player;
+Keywords=spruce;spotify;music;player;
+StartupNotify=true
 StartupWMClass=spruce
 DESKTOP
 chmod 644 "$app_dir/spruce.desktop"

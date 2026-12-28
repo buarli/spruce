@@ -616,6 +616,32 @@ impl Backend {
             Ok(_) => return Ok(()),
             Err(error) => error,
         };
+        if first_error.contains("Restriction violated") {
+            if let Ok(Some(playback)) = self.playback() {
+                if playback.is_playing {
+                    let current_uri = playback
+                        .item
+                        .as_ref()
+                        .map(|track| track.uri.as_str())
+                        .unwrap_or_default();
+                    let is_resume =
+                        body.get("uris").is_none() && body.get("context_uri").is_none();
+                    let offset_matches = body
+                        .pointer("/offset/uri")
+                        .and_then(Value::as_str)
+                        .is_some_and(|uri| uri == current_uri);
+                    let first_uri_matches = body
+                        .get("uris")
+                        .and_then(Value::as_array)
+                        .and_then(|uris| uris.first())
+                        .and_then(Value::as_str)
+                        .is_some_and(|uri| uri == current_uri);
+                    if is_resume || offset_matches || first_uri_matches {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         if !is_retryable_play_error(&first_error) {
             return Err(first_error);
         }
@@ -663,7 +689,13 @@ impl Backend {
                 match self.api("PUT", &play_path(Some(&candidate)), Some(&body)) {
                     Ok(_) => return Ok(()),
                     Err(error) if is_retryable_play_error(&error) => {
+                        let restricted = error.contains("Restriction violated");
                         last_error = error;
+                        // A restriction that survives a device wake-up is
+                        // usually about the item itself; don't hammer Spotify.
+                        if restricted && attempt >= 7 {
+                            break;
+                        }
                     }
                     Err(error) if error.contains("rate limiting") => return Err(error),
                     Err(error) => {
@@ -677,15 +709,48 @@ impl Backend {
     }
 
     pub fn pause(&self) -> Result<(), String> {
-        self.api("PUT", "/me/player/pause", None).map(|_| ())
+        match self.api("PUT", "/me/player/pause", None) {
+            Ok(_) => Ok(()),
+            Err(error) if error.contains("Restriction violated") => {
+                match self.playback() {
+                    Ok(Some(playback)) if !playback.is_playing => Ok(()),
+                    _ => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn next(&self) -> Result<(), String> {
-        self.api("POST", "/me/player/next", None).map(|_| ())
+        match self.api("POST", "/me/player/next", None) {
+            Ok(_) => Ok(()),
+            Err(error) if error.contains("Restriction violated") => {
+                if let Ok(queue) = self.queue() {
+                    if queue.queue.is_empty() {
+                        return Ok(());
+                    }
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn previous(&self) -> Result<(), String> {
-        self.api("POST", "/me/player/previous", None).map(|_| ())
+        match self.api("POST", "/me/player/previous", None) {
+            Ok(_) => Ok(()),
+            Err(error) if error.contains("Restriction violated") => {
+                // Spotify returns 403 Restriction violated when there is no
+                // previous item; restarting the current track is the expected
+                // player behaviour in that case.
+                match self.seek(0) {
+                    Ok(()) => Ok(()),
+                    Err(seek_error) if seek_error.contains("Restriction violated") => Ok(()),
+                    Err(seek_error) => Err(seek_error),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn shuffle(&self, state: bool) -> Result<(), String> {
@@ -808,7 +873,9 @@ fn parse_token_response(text: &str, previous: Option<&Token>) -> Result<Token, S
 }
 
 fn is_retryable_play_error(error: &str) -> bool {
-    error.contains("No active device") || error.contains("Device not found")
+    error.contains("No active device")
+        || error.contains("Device not found")
+        || error.contains("Restriction violated")
 }
 
 fn interpret_response(response: reqwest::blocking::Response) -> Result<Value, String> {
