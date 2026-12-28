@@ -1,0 +1,4186 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    canvas, div, ease_in_out, ease_out_quint, linear_color_stop, linear_gradient, point,
+    prelude::*, px, quad, rgba, size, transparent_black, AnyElement, Animation, AnimationExt as _,
+    Bounds, Context, Div, Entity, FontWeight, IntoElement, MouseDownEvent, Render,
+    Rgba, Subscription, Window,
+};
+use serde_json::{json, Value};
+
+use crate::backend::{
+    Backend, CacheData, CssFile, DetailData, Device, LocalStatus, Playback, Playlist, Profile, SearchResults, Track,
+};
+use crate::ui::input::{InputEvent, TextInput};
+use crate::ui::theme::Palette;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum View {
+    Home,
+    Search,
+    Library,
+    Detail { kind: String, id: String },
+}
+
+#[derive(Clone)]
+struct Toast {
+    message: String,
+    error: bool,
+    at: Instant,
+}
+
+pub struct SpruceApp {
+    backend: Arc<Backend>,
+    palette: Palette,
+    auth_logged_in: bool,
+    auth_busy: bool,
+    auth_error: Option<String>,
+    client_id_input: Entity<TextInput>,
+    search_input: Entity<TextInput>,
+    soloist_key_input: Entity<TextInput>,
+    profile: Option<Profile>,
+    playlists: Vec<Playlist>,
+    recent: Vec<Track>,
+    playback: Option<Playback>,
+    devices: Vec<Device>,
+    search_results: SearchResults,
+    search_query: String,
+    search_loading: bool,
+    detail: Option<DetailData>,
+    detail_key: Option<String>,
+    detail_loading: bool,
+    view: View,
+    history: Vec<View>,
+    history_index: usize,
+    home_loading: bool,
+    playback_polling: bool,
+    local: LocalStatus,
+    themes: Vec<CssFile>,
+    snippets: Vec<CssFile>,
+    selected_theme: String,
+    enabled_snippets: HashSet<String>,
+    theme_hashes: Vec<(String, Palette)>,
+    preferred_device_id: Option<String>,
+    drawer_open: bool,
+    drawer_seq: u64,
+    device_menu_open: bool,
+    volume: u32,
+    last_volume: u32,
+    muted: bool,
+    toast: Option<Toast>,
+    toast_seq: u64,
+    last_tick: Instant,
+    last_playback_poll: Instant,
+    pairing_notice_shown: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SpruceApp {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let backend = Backend::new();
+        let auth = backend.auth_status();
+        let cache = backend.load_cache();
+        let themes = backend.list_css("themes").unwrap_or_default();
+        let snippets = backend.list_css("snippets").unwrap_or_default();
+
+        let mut selected_theme = if cache.selected_theme.trim().is_empty() {
+            "System24 Spotify".to_string()
+        } else {
+            cache.selected_theme.clone()
+        };
+        if !themes.iter().any(|theme| theme.name == selected_theme) {
+            selected_theme = themes
+                .iter()
+                .find(|theme| theme.name == "Default")
+                .or_else(|| themes.first())
+                .map(|theme| theme.name.clone())
+                .unwrap_or_else(|| "Default".to_string());
+        }
+        let enabled_snippets: HashSet<String> = cache.enabled_snippets.iter().cloned().collect();
+        let palette = Self::compute_palette(&themes, &snippets, &selected_theme, &enabled_snippets);
+
+        let client_id_initial = auth.client_id.clone().unwrap_or_default();
+        let client_id_input = {
+            let p = palette;
+            cx.new(|cx| {
+                let mut input = TextInput::new("Spotify Client ID", cx);
+                input.set_style(p.surface, p.outline, p.text, p.dim, p.accent, p.radius_sm);
+                if !client_id_initial.is_empty() {
+                    input.set_content(client_id_initial.clone(), cx);
+                }
+                input
+            })
+        };
+        let search_input = {
+            let p = palette;
+            cx.new(|cx| {
+                let mut input = TextInput::new("Search songs, albums, artists…", cx);
+                input.set_style(p.surface, p.outline, p.text, p.dim, p.accent, p.radius_sm);
+                input.height = 38.0;
+                input
+            })
+        };
+        let soloist_key_input = {
+            let p = palette;
+            cx.new(|cx| {
+                let mut input = TextInput::new("Paste your Spotify Soloist key…", cx);
+                input.set_style(p.surface, p.outline, p.text, p.dim, p.accent, p.radius_sm);
+                input
+            })
+        };
+
+        let subscription = cx.subscribe(&search_input, |this, _emitter, event: &InputEvent, cx| {
+            let InputEvent::Submit(query) = event;
+            this.submit_search(query.clone(), cx);
+        });
+        let login_subscription = cx.subscribe(&client_id_input, |this, _emitter, event: &InputEvent, cx| {
+            let InputEvent::Submit(_) = event;
+            this.start_login(cx);
+        });
+        let key_subscription = cx.subscribe(&soloist_key_input, |this, _emitter, event: &InputEvent, cx| {
+            let InputEvent::Submit(_) = event;
+            this.save_soloist_key(cx);
+        });
+
+        let local = backend.local_status();
+        let selected_device = cache.preferred_device_id.clone();
+        let logged_in = auth.logged_in;
+        let theme_hashes = themes
+            .iter()
+            .map(|theme| (theme.name.clone(), Palette::from_css(&theme.css, &[])))
+            .collect();
+        let profile = if logged_in { cache.profile.clone() } else { None };
+        let playlists = if logged_in { cache.playlists.clone() } else { Vec::new() };
+        let recent = if logged_in { cache.recently_played.clone() } else { Vec::new() };
+        let playback = if logged_in { cache.playback.clone() } else { None };
+        let volume = playback
+            .as_ref()
+            .and_then(|pb| pb.device.as_ref())
+            .and_then(|device| device.volume_percent)
+            .unwrap_or(60);
+
+        let mut app = Self {
+            backend: backend.clone(),
+            palette,
+            auth_logged_in: logged_in,
+            auth_busy: false,
+            auth_error: None,
+            client_id_input,
+            search_input,
+            soloist_key_input,
+            profile,
+            playlists,
+            recent,
+            playback,
+            devices: Vec::new(),
+            search_results: SearchResults::default(),
+            search_query: String::new(),
+            search_loading: false,
+            detail: None,
+            detail_key: None,
+            detail_loading: false,
+            view: View::Home,
+            history: vec![View::Home],
+            history_index: 0,
+            home_loading: false,
+            playback_polling: false,
+            local,
+            themes,
+            snippets,
+            selected_theme,
+            enabled_snippets,
+            theme_hashes,
+            preferred_device_id: selected_device,
+            drawer_open: false,
+            drawer_seq: 0,
+            device_menu_open: false,
+            volume,
+            last_volume: if volume > 0 { volume } else { 60 },
+            muted: false,
+            toast: None,
+            toast_seq: 0,
+            last_tick: Instant::now(),
+            last_playback_poll: Instant::now() - Duration::from_secs(10),
+            pairing_notice_shown: false,
+            _subscriptions: vec![subscription, login_subscription, key_subscription],
+        };
+
+        if logged_in {
+            app.start_ticker(cx);
+            app.refresh_home(cx);
+            if let Some(pb) = &app.playback {
+                if let Some(device) = &pb.device {
+                    if let Some(volume) = device.volume_percent {
+                        app.volume = volume;
+                        if volume > 0 {
+                            app.last_volume = volume;
+                            app.muted = false;
+                        }
+                    }
+                }
+            }
+        } else {
+            app.start_ticker(cx);
+        }
+        app
+    }
+
+    fn compute_palette(
+        themes: &[CssFile],
+        snippets: &[CssFile],
+        selected_theme: &str,
+        enabled: &HashSet<String>,
+    ) -> Palette {
+        let theme_css = themes
+            .iter()
+            .find(|theme| theme.name == selected_theme)
+            .map(|theme| theme.css.as_str())
+            .unwrap_or("");
+        let active: Vec<(String, String)> = snippets
+            .iter()
+            .filter(|snippet| enabled.contains(&snippet.name))
+            .map(|snippet| (snippet.name.clone(), snippet.css.clone()))
+            .collect();
+        Palette::from_css(theme_css, &active)
+    }
+
+    fn spawn_bg<T, F, H>(cx: &mut Context<Self>, work: F, done: H)
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        H: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    {
+        let task = cx.background_spawn(async move { work() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                done(this, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_ticker(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1000))
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| this.tick(cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_tick).as_millis() as u64;
+        self.last_tick = now;
+        let mut changed = false;
+
+        if let Some(playback) = self.playback.as_mut() {
+            if playback.is_playing {
+                let duration = playback
+                    .item
+                    .as_ref()
+                    .map(|track| track.duration_ms)
+                    .unwrap_or(0);
+                if duration > 0 {
+                    playback.progress_ms = (playback.progress_ms + elapsed).min(duration);
+                } else {
+                    playback.progress_ms += elapsed;
+                }
+                changed = true;
+            }
+        }
+
+        let local = self.backend.local_status();
+        let local_changed = local.running != self.local.running
+            || local.starting != self.local.starting
+            || local.pairing != self.local.pairing
+            || local.error != self.local.error;
+        if local_changed {
+            let was_running = self.local.running;
+            let was_pairing = self.local.pairing;
+            self.local = local;
+            changed = true;
+            if self.local.running && !was_running {
+                self.set_toast("Local playback is ready on this computer.", false);
+            }
+            if self.local.pairing && !was_pairing && !self.pairing_notice_shown {
+                self.pairing_notice_shown = true;
+                self.set_toast(
+                    "Pair Spruce once in Spotify → Connect → Devices → Spruce.",
+                    false,
+                );
+            }
+            if let Some(error) = self.local.error.clone() {
+                if !error.is_empty() {
+                    self.set_toast(error, true);
+                }
+            }
+        }
+
+        if let Some(toast) = &self.toast {
+            if now.duration_since(toast.at) > Duration::from_secs(4) {
+                self.toast = None;
+                changed = true;
+            }
+        }
+
+        if self.auth_logged_in
+            && !self.playback_polling
+            && now.duration_since(self.last_playback_poll) >= Duration::from_secs(5)
+        {
+            self.request_playback(cx);
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn set_toast(&mut self, message: impl Into<String>, error: bool) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            error,
+            at: Instant::now(),
+        });
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+    }
+
+    fn auth_status(&mut self, logged_in: bool) {
+        self.auth_logged_in = logged_in;
+    }
+
+    fn sync_input_styles(&mut self, cx: &mut Context<Self>) {
+        let p = self.palette;
+        for input in [&self.client_id_input, &self.search_input, &self.soloist_key_input] {
+            input.update(cx, |input, _| {
+                input.set_style(p.surface, p.outline, p.text, p.dim, p.accent, p.radius_sm);
+            });
+        }
+    }
+
+    fn apply_theme(&mut self, cx: &mut Context<Self>) {
+        self.palette = Self::compute_palette(
+            &self.themes,
+            &self.snippets,
+            &self.selected_theme,
+            &self.enabled_snippets,
+        );
+        self.sync_input_styles(cx);
+    }
+
+    fn cache_snapshot(&self) -> CacheData {
+        CacheData {
+            profile: self.profile.clone(),
+            playlists: self.playlists.clone(),
+            recently_played: self.recent.clone(),
+            playback: self.playback.clone(),
+            selected_theme: self.selected_theme.clone(),
+            enabled_snippets: {
+                let mut names: Vec<String> = self.enabled_snippets.iter().cloned().collect();
+                names.sort();
+                names
+            },
+            preferred_device_id: self.preferred_device_id.clone(),
+        }
+    }
+
+    fn save_cache(&self, cx: &mut Context<Self>) {
+        let cache = self.cache_snapshot();
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.save_cache(&cache),
+            |_this, _result, _cx| {},
+        );
+    }
+
+    fn start_login(&mut self, cx: &mut Context<Self>) {
+        if self.auth_busy {
+            return;
+        }
+        let client_id = self.client_id_input.read(cx).content().trim().to_string();
+        if client_id.is_empty() {
+            self.auth_error = Some("Enter your Spotify Client ID first.".to_string());
+            cx.notify();
+            return;
+        }
+        self.auth_error = None;
+        self.auth_busy = true;
+        cx.notify();
+        let backend = self.backend.clone();
+        let id_for_task = client_id;
+        Self::spawn_bg(
+            cx,
+            move || {
+                let res = backend
+                    .set_client_id(&id_for_task)
+                    .and_then(|_| backend.login());
+                let auth = backend.auth_status();
+                (res, auth)
+            },
+            move |this, (result, auth), cx| {
+                this.auth_busy = false;
+                match result {
+                    Ok(()) => {
+                        this.auth_status(auth.logged_in);
+                        this.set_toast("Signed in to Spotify.", false);
+                        this.view = View::Home;
+                        this.history = vec![View::Home];
+                        this.history_index = 0;
+                        this.refresh_home(cx);
+                        this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                    }
+                    Err(error) => {
+                        this.auth_error = Some(error.clone());
+                        this.auth_status(auth.logged_in);
+                        this.set_toast(error, true);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || {
+                let res = backend.logout();
+                (res, backend.auth_status())
+            },
+            |this, (result, auth), cx| {
+                match result {
+                    Ok(()) => this.set_toast("Signed out.", false),
+                    Err(error) => this.set_toast(error, true),
+                }
+                this.auth_status(auth.logged_in);
+                this.profile = None;
+                this.playlists.clear();
+                this.recent.clear();
+                this.playback = None;
+                this.devices.clear();
+                this.search_results = SearchResults::default();
+                this.search_query = String::new();
+                this.detail = None;
+                this.detail_key = None;
+                this.view = View::Home;
+                this.history = vec![View::Home];
+                this.history_index = 0;
+                this.preferred_device_id = None;
+                this.drawer_open = false;
+                this.device_menu_open = false;
+                this.local = LocalStatus::default();
+                this.local = this.backend.local_status();
+                this.pairing_notice_shown = false;
+                this.auth_error = None;
+                this.client_id_input.update(cx, |input, cx| input.clear(cx));
+                cx.notify();
+            },
+        );
+    }
+
+    fn refresh_home(&mut self, cx: &mut Context<Self>) {
+        if self.home_loading {
+            return;
+        }
+        self.home_loading = true;
+        cx.notify();
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || {
+                let home = backend.fetch_home();
+                let devices = backend.devices().unwrap_or_default();
+                (home, devices)
+            },
+            |this, (home_result, devices), cx| {
+                this.home_loading = false;
+                match home_result {
+                    Ok(home) => {
+                        if let Some(profile) = home.profile {
+                            this.profile = Some(profile);
+                        }
+                        this.playlists = home.playlists;
+                        this.recent = home.recently_played;
+                        if home.playback.is_some() {
+                            this.playback = home.playback;
+                        }
+                        if let Some(device) = this
+                            .playback
+                            .as_ref()
+                            .and_then(|playback| playback.device.as_ref())
+                        {
+                            if let Some(volume) = device.volume_percent {
+                                this.volume = volume;
+                                if volume > 0 {
+                                    this.last_volume = volume;
+                                    this.muted = false;
+                                }
+                            }
+                        }
+                        this.devices = devices;
+                        this.save_cache(cx);
+                    }
+                    Err(error) => {
+                        this.set_toast(error, true);
+                    }
+                }
+                this.last_playback_poll = Instant::now();
+                cx.notify();
+            },
+        );
+    }
+
+    fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.devices(),
+            |this, result, _cx| match result {
+                Ok(devices) => this.devices = devices,
+                Err(error) => this.set_toast(error, true),
+            },
+        );
+    }
+
+    fn request_playback(&mut self, cx: &mut Context<Self>) {
+        if self.playback_polling || !self.auth_logged_in {
+            return;
+        }
+        self.playback_polling = true;
+        self.last_playback_poll = Instant::now();
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.playback(),
+            |this, result, cx| {
+                this.playback_polling = false;
+                match result {
+                    Ok(Some(playback)) => {
+                        this.apply_playback(playback, cx);
+                    }
+                    Ok(None) => {
+                        if this.playback.is_some() {
+                            this.playback = None;
+                            cx.notify();
+                        }
+                    }
+                    Err(_) => {}
+                }
+            },
+        );
+    }
+
+    fn apply_playback(&mut self, playback: Playback, cx: &mut Context<Self>) {
+        if let Some(device) = playback.device.as_ref() {
+            if let Some(volume) = device.volume_percent {
+                if self.volume != volume {
+                    self.volume = volume;
+                    if volume > 0 {
+                        self.last_volume = volume;
+                        self.muted = false;
+                    }
+                }
+            }
+        }
+        let item_changed = playback.item.as_ref().map(|track| track.id.as_str())
+            != self
+                .playback
+                .as_ref()
+                .and_then(|pb| pb.item.as_ref())
+                .map(|track| track.id.as_str());
+        self.playback = Some(playback);
+        if item_changed {
+            cx.notify();
+        }
+    }
+
+    fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let query = query.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        self.search_query = query.clone();
+        self.search_loading = true;
+        self.search_results = SearchResults::default();
+        self.navigate(View::Search, cx);
+        cx.notify();
+        let backend = self.backend.clone();
+        let for_task = query.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.search(&for_task),
+            move |this, result, cx| {
+                if this.search_query != query {
+                    return;
+                }
+                this.search_loading = false;
+                match result {
+                    Ok(results) => this.search_results = results,
+                    Err(error) => this.set_toast(error, true),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn navigate(&mut self, view: View, cx: &mut Context<Self>) {
+        if self.view == view {
+            if let View::Detail { kind, id } = view {
+                if self.detail_key.as_deref() != Some(&format!("{kind}:{id}")) {
+                    self.load_detail(kind, id, cx);
+                }
+            }
+            return;
+        }
+        if self.history_index + 1 < self.history.len() {
+            self.history.truncate(self.history_index + 1);
+        }
+        self.history.push(view.clone());
+        self.history_index = self.history.len() - 1;
+        self.view = view;
+        self.device_menu_open = false;
+        if let View::Detail { kind, id } = self.current_view() {
+            self.load_detail(kind, id, cx);
+        }
+        cx.notify();
+    }
+
+    fn current_view(&self) -> View {
+        self.view.clone()
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.history_index == 0 {
+            return;
+        }
+        self.history_index -= 1;
+        self.view = self.history[self.history_index].clone();
+        if let View::Detail { kind, id } = self.current_view() {
+            self.load_detail(kind, id, cx);
+        }
+        cx.notify();
+    }
+
+    fn go_forward(&mut self, cx: &mut Context<Self>) {
+        if self.history_index + 1 >= self.history.len() {
+            return;
+        }
+        self.history_index += 1;
+        self.view = self.history[self.history_index].clone();
+        if let View::Detail { kind, id } = self.current_view() {
+            self.load_detail(kind, id, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_detail(&mut self, kind: impl Into<String>, id: impl Into<String>, cx: &mut Context<Self>) {
+        let kind = kind.into();
+        let id = id.into();
+        self.navigate(View::Detail { kind, id }, cx);
+    }
+
+    fn load_detail(&mut self, kind: String, id: String, cx: &mut Context<Self>) {
+        let key = format!("{kind}:{id}");
+        if self.detail_key.as_deref() == Some(&key) && (self.detail.is_some() || self.detail_loading) {
+            return;
+        }
+        self.detail_key = Some(key.clone());
+        self.detail = None;
+        self.detail_loading = true;
+        cx.notify();
+        let backend = self.backend.clone();
+        let for_task_kind = kind.clone();
+        let for_task_id = id.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.detail(&for_task_kind, (!for_task_id.is_empty()).then_some(for_task_id.as_str())),
+            move |this, result, cx| {
+                if this.detail_key.as_deref() != Some(&key) {
+                    return;
+                }
+                this.detail_loading = false;
+                match result {
+                    Ok(detail) => this.detail = Some(detail),
+                    Err(error) => this.set_toast(error, true),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn preferred_and_active(&self) -> (Option<String>, Option<String>) {
+        let active = self
+            .playback
+            .as_ref()
+            .and_then(|pb| pb.device.as_ref())
+            .map(|device| device.id.clone());
+        (self.preferred_device_id.clone(), active)
+    }
+
+    fn optimistic_play(&mut self, track: Option<Track>, cx: &mut Context<Self>) {
+        if let Some(track) = track {
+            self.playback = Some(Playback {
+                is_playing: true,
+                progress_ms: 0,
+                shuffle_state: self
+                    .playback
+                    .as_ref()
+                    .map(|pb| pb.shuffle_state)
+                    .unwrap_or(false),
+                repeat_state: self
+                    .playback
+                    .as_ref()
+                    .map(|pb| pb.repeat_state.clone())
+                    .unwrap_or_else(|| "off".to_string()),
+                device: self.playback.as_ref().and_then(|pb| pb.device.clone()),
+                item: Some(track),
+            });
+        } else if let Some(playback) = self.playback.as_mut() {
+            playback.is_playing = true;
+        }
+        self.last_playback_poll = Instant::now();
+        cx.notify();
+    }
+
+    fn play_body(&mut self, body: Value, optimistic_track: Option<Track>, cx: &mut Context<Self>) {
+        let (preferred, active) = self.preferred_and_active();
+        let backend = self.backend.clone();
+        self.optimistic_play(optimistic_track, cx);
+        Self::spawn_bg(
+            cx,
+            move || backend.play(preferred.as_deref(), active.as_deref(), body),
+            |this, result, cx| match result {
+                Ok(()) => {
+                    this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                    this.request_playback(cx);
+                }
+                Err(error) => {
+                    this.set_toast(error, true);
+                    this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                    this.request_playback(cx);
+                }
+            },
+        );
+    }
+
+    fn play_track(&mut self, track: Track, context_uri: Option<String>, cx: &mut Context<Self>) {
+        if track.uri.is_empty() {
+            self.set_toast("This track cannot be played.", true);
+            cx.notify();
+            return;
+        }
+        let body = if let Some(context) = context_uri {
+            json!({ "context_uri": context, "offset": { "uri": track.uri } })
+        } else {
+            json!({ "uris": [track.uri] })
+        };
+        self.play_body(body, Some(track), cx);
+    }
+
+    fn play_detail(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        if detail.tracks.is_empty() {
+            self.set_toast("Nothing to play here yet.", false);
+            cx.notify();
+            return;
+        }
+        let first = detail.tracks.first().cloned();
+        let body = if (detail.kind == "playlist" || detail.kind == "album")
+            && detail.context_uri.is_some()
+        {
+            json!({ "context_uri": detail.context_uri.clone() })
+        } else {
+            let uris: Vec<String> = detail
+                .tracks
+                .iter()
+                .filter(|track| !track.uri.is_empty())
+                .take(100)
+                .map(|track| track.uri.clone())
+                .collect();
+            if uris.is_empty() {
+                self.set_toast("Nothing to play here yet.", false);
+                cx.notify();
+                return;
+            }
+            json!({ "uris": uris })
+        };
+        self.play_body(body, first, cx);
+    }
+
+    fn play_recent(&mut self, cx: &mut Context<Self>) {
+        let uris: Vec<String> = self
+            .recent
+            .iter()
+            .filter(|track| !track.uri.is_empty())
+            .take(20)
+            .map(|track| track.uri.clone())
+            .collect();
+        if uris.is_empty() {
+            self.set_toast("Play a track somewhere in Spotify first.", false);
+            cx.notify();
+            return;
+        }
+        let first = self.recent.first().cloned();
+        self.play_body(json!({ "uris": uris }), first, cx);
+    }
+
+    fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
+        let Some(playback) = self.playback.as_ref() else {
+            self.set_toast("Pick a track to start listening.", false);
+            cx.notify();
+            return;
+        };
+        if playback.item.is_none() {
+            self.set_toast("Pick a track to start listening.", false);
+            cx.notify();
+            return;
+        }
+        let is_playing = playback.is_playing;
+        let backend = self.backend.clone();
+        if is_playing {
+            if let Some(pb) = self.playback.as_mut() {
+                pb.is_playing = false;
+            }
+            cx.notify();
+            Self::spawn_bg(
+                cx,
+                move || backend.pause(),
+                |this, result, cx| {
+                    if let Err(error) = result {
+                        this.set_toast(error, true);
+                    }
+                    this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                    cx.notify();
+                },
+            );
+        } else {
+            if let Some(pb) = self.playback.as_mut() {
+                pb.is_playing = true;
+            }
+            cx.notify();
+            let (preferred, active) = self.preferred_and_active();
+            Self::spawn_bg(
+                cx,
+                move || backend.play(preferred.as_deref(), active.as_deref(), json!({})),
+                |this, result, cx| {
+                    if let Err(error) = result {
+                        this.set_toast(error, true);
+                    }
+                    this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                    this.request_playback(cx);
+                },
+            );
+        }
+    }
+
+    fn playback_command<F>(&mut self, cx: &mut Context<Self>, command: F)
+    where
+        F: FnOnce(&Backend) -> Result<(), String> + Send + 'static,
+    {
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || command(&backend),
+            |this, result, cx| {
+                if let Err(error) = result {
+                    this.set_toast(error, true);
+                }
+                this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                this.request_playback(cx);
+                cx.notify();
+            },
+        );
+    }
+
+    fn next_track(&mut self, cx: &mut Context<Self>) {
+        self.playback_command(cx, |backend| backend.next());
+    }
+
+    fn previous_track(&mut self, cx: &mut Context<Self>) {
+        self.playback_command(cx, |backend| backend.previous());
+    }
+
+    fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        let current = self
+            .playback
+            .as_ref()
+            .map(|pb| pb.shuffle_state)
+            .unwrap_or(false);
+        let next = !current;
+        if let Some(pb) = self.playback.as_mut() {
+            pb.shuffle_state = next;
+        }
+        cx.notify();
+        self.playback_command(cx, move |backend| backend.shuffle(next));
+    }
+
+    fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
+        let current = self
+            .playback
+            .as_ref()
+            .map(|pb| pb.repeat_state.as_str())
+            .unwrap_or("off");
+        let next = match current {
+            "off" => "context",
+            "context" => "track",
+            _ => "off",
+        }
+        .to_string();
+        if let Some(pb) = self.playback.as_mut() {
+            pb.repeat_state = next.clone();
+        }
+        cx.notify();
+        self.playback_command(cx, move |backend| backend.repeat(&next));
+    }
+
+    fn seek_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let Some(playback) = self.playback.as_ref() else {
+            return;
+        };
+        let duration = playback
+            .item
+            .as_ref()
+            .map(|track| track.duration_ms)
+            .unwrap_or(0);
+        if duration == 0 {
+            return;
+        }
+        let position = ((duration as f64) * (fraction.clamp(0.0, 1.0) as f64)) as u64;
+        if let Some(pb) = self.playback.as_mut() {
+            pb.progress_ms = position;
+        }
+        cx.notify();
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.seek(position),
+            |this, result, _cx| {
+                if let Err(error) = result {
+                    this.set_toast(error, true);
+                }
+            },
+        );
+    }
+
+    fn set_volume(&mut self, volume: u32, cx: &mut Context<Self>) {
+        let volume = volume.min(100);
+        self.volume = volume;
+        if volume > 0 {
+            self.last_volume = volume;
+            self.muted = false;
+        } else {
+            self.muted = true;
+        }
+        if let Some(pb) = self.playback.as_mut() {
+            if let Some(device) = pb.device.as_mut() {
+                device.volume_percent = Some(volume);
+            }
+        }
+        cx.notify();
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.set_volume(volume),
+            |this, result, _cx| {
+                if let Err(error) = result {
+                    this.set_toast(error, true);
+                }
+            },
+        );
+    }
+
+    fn set_volume_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let volume = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+        self.set_volume(volume, cx);
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if self.muted || self.volume == 0 {
+            let restore = self.last_volume.max(1);
+            self.set_volume(restore, cx);
+        } else {
+            self.set_volume(0, cx);
+        }
+    }
+
+    fn select_device(&mut self, device: Device, cx: &mut Context<Self>) {
+        self.device_menu_open = false;
+        self.preferred_device_id = Some(device.id.clone());
+        self.save_cache(cx);
+        self.set_toast(format!("Switched to {}", device.name), false);
+        cx.notify();
+        let backend = self.backend.clone();
+        let device_id = device.id.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.transfer(&device_id),
+            move |this, result, cx| {
+                match result {
+                    Ok(()) => {
+                        this.last_playback_poll = Instant::now() - Duration::from_secs(10);
+                        this.request_playback(cx);
+                    }
+                    Err(error) => this.set_toast(error, true),
+                }
+                cx.notify();
+            },
+        );
+        self.refresh_devices(cx);
+    }
+
+    fn select_theme(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.selected_theme == name {
+            return;
+        }
+        self.selected_theme = name;
+        self.apply_theme(cx);
+        self.save_cache(cx);
+        self.set_toast(format!("Theme: {}", self.selected_theme), false);
+        cx.notify();
+    }
+
+    fn toggle_snippet(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.enabled_snippets.contains(&name) {
+            self.enabled_snippets.remove(&name);
+        } else {
+            self.enabled_snippets.insert(name);
+        }
+        self.apply_theme(cx);
+        self.save_cache(cx);
+        cx.notify();
+    }
+
+    fn reload_css(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || (backend.list_css("themes"), backend.list_css("snippets")),
+            |this, result, cx| {
+                match result {
+                    (Ok(themes), Ok(snippets)) => {
+                        this.themes = themes;
+                        this.snippets = snippets;
+                        if !this.themes.iter().any(|theme| theme.name == this.selected_theme) {
+                            this.selected_theme = this
+                                .themes
+                                .iter()
+                                .find(|theme| theme.name == "Default")
+                                .or_else(|| this.themes.first())
+                                .map(|theme| theme.name.clone())
+                                .unwrap_or_else(|| "Default".to_string());
+                        }
+                        let enabled = this.enabled_snippets.clone();
+                        this.enabled_snippets = enabled
+                            .into_iter()
+                            .filter(|name| this.snippets.iter().any(|snippet| &snippet.name == name))
+                            .collect();
+                        this.theme_hashes = this
+                            .themes
+                            .iter()
+                            .map(|theme| (theme.name.clone(), Palette::from_css(&theme.css, &[])))
+                            .collect();
+                        this.apply_theme(cx);
+                        this.set_toast("Reloaded CSS files from disk.", false);
+                    }
+                    (Err(error), _) | (_, Err(error)) => this.set_toast(error, true),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn open_css_folder(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.open_css_folder(kind),
+            |this, result, cx| {
+                if let Err(error) = result {
+                    this.set_toast(error, true);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn save_soloist_key(&mut self, cx: &mut Context<Self>) {
+        let key = self.soloist_key_input.read(cx).content().trim().to_string();
+        if key.is_empty() {
+            self.set_toast("Paste your Spotify Soloist key first.", true);
+            cx.notify();
+            return;
+        }
+        self.soloist_key_input.update(cx, |input, cx| input.clear(cx));
+        let backend = self.backend.clone();
+        Self::spawn_bg(
+            cx,
+            move || backend.set_soloist_key(&key),
+            |this, result, cx| {
+                match result {
+                    Ok(()) => {
+                        this.set_toast("Soloist key saved. Restarting local playback…", false);
+                        this.local = this.backend.local_status();
+                    }
+                    Err(error) => this.set_toast(error, true),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn start_local(&mut self, cx: &mut Context<Self>) {
+        self.backend.local.start();
+        self.set_toast("Starting local playback…", false);
+        cx.notify();
+    }
+
+    fn effective_devices(&self) -> Vec<Device> {
+        let mut devices = self.devices.clone();
+        if self.local.running || self.local.starting || self.local.pairing {
+            if !devices.iter().any(|device| device.id == self.local.device_id) {
+                devices.insert(
+                    0,
+                    Device {
+                        id: self.local.device_id.clone(),
+                        name: self.local.device_name.clone(),
+                        kind: "Computer".to_string(),
+                        is_active: self
+                            .playback
+                            .as_ref()
+                            .and_then(|pb| pb.device.as_ref())
+                            .map(|device| device.id == self.local.device_id)
+                            .unwrap_or(false),
+                        volume_percent: Some(self.volume),
+                        supports_volume: true,
+                    },
+                );
+            }
+        }
+        devices
+    }
+
+    fn open_drawer(&mut self, cx: &mut Context<Self>) {
+        self.drawer_open = true;
+        self.drawer_seq = self.drawer_seq.wrapping_add(1);
+        self.device_menu_open = false;
+        cx.notify();
+    }
+
+    fn close_drawer(&mut self, cx: &mut Context<Self>) {
+        self.drawer_open = false;
+        cx.notify();
+    }
+
+    fn login_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let redirect = crate::backend::core::REDIRECT_URI;
+        let busy = self.auth_busy;
+        let error = self.auth_error.clone();
+
+        let mut card = div()
+            .w(px(520.))
+            .p(px(32.))
+            .rounded(px(p.radius))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.outline)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .size(px(44.))
+                            .rounded(px(p.radius_sm))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(p.accent)
+                            .text_color(p.on_accent)
+                            .text_size(px(24.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("S"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(24.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Spruce"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.dim)
+                                    .child("A native Spotify client in Rust + GPUI"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Connect your Spotify account"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(p.secondary)
+                    .line_height(px(20.))
+                    .child(
+                        "Sign in with your own Spotify Developer app using OAuth PKCE. \
+                         Save the redirect URI below in your Spotify app settings first.",
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.dim)
+                            .child("SPOTIFY CLIENT ID"),
+                    )
+                    .child(self.client_id_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .p(px(10.))
+                    .rounded(px(p.radius_sm))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.outline)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(p.dim)
+                                    .child("REDIRECT URI"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_family("JetBrains Mono")
+                                    .child(redirect.to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("copy-redirect")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(p.radius_sm))
+                            .bg(p.surface_hover)
+                            .hover(|style| style.bg(p.surface_active))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    crate::backend::core::REDIRECT_URI.to_string(),
+                                ));
+                                this.set_toast("Redirect URI copied.", false);
+                                cx.notify();
+                            }))
+                            .child("Copy"),
+                    ),
+            );
+
+        if let Some(error) = error {
+            card = card.child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(p.radius_sm))
+                    .bg(p.danger.opacity(0.12))
+                    .border_1()
+                    .border_color(p.danger.opacity(0.45))
+                    .text_color(p.danger)
+                    .text_size(px(12.))
+                    .child(error),
+            );
+        }
+
+        let button_label = if busy {
+            "Waiting for Spotify in your browser…"
+        } else {
+            "Sign in with Spotify"
+        };
+        card = card.child(
+            div()
+                .id("login-button")
+                .w_full()
+                .h(px(44.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(p.radius_sm))
+                .bg(if busy { p.surface_active } else { p.accent })
+                .hover(|style| style.bg(p.accent_hover))
+                .cursor_pointer()
+                .text_color(p.on_accent)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(14.))
+                .when(busy, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(13.))
+                            .with_animation(
+                                "login-pulse",
+                                Animation::new(Duration::from_millis(700))
+                                    .repeat()
+                                    .with_easing(ease_in_out),
+                                |el, delta| el.opacity(0.55 + 0.45 * delta),
+                            )
+                            .child(button_label),
+                    )
+                })
+                .when(!busy, |el| el.child(button_label))
+                .on_click(cx.listener(|this, _, _, cx| this.start_login(cx))),
+        );
+
+        card = card.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(p.dim)
+                .line_height(px(17.))
+                .child(
+                    "Soloist local playback starts automatically after sign-in. \
+                     If you already signed in before, Spruce resumes from your saved session.",
+                ),
+        );
+
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(p.bg)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(120.))
+                    .left(px(120.))
+                    .size(px(360.))
+                    .rounded_full()
+                    .bg(p.accent.opacity(0.07)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(100.))
+                    .right(px(140.))
+                    .size(px(420.))
+                    .rounded_full()
+                    .bg(p.surface_hover.opacity(0.35)),
+            )
+            .child(
+                card.with_animation(
+                    "login-card-in",
+                    Animation::new(Duration::from_millis(420)).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(delta),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let profile_name = self
+            .profile
+            .as_ref()
+            .map(|profile| profile.name().to_string())
+            .unwrap_or_else(|| "Spotify".to_string());
+        let local = &self.local;
+        let local_color = if local.running {
+            p.accent
+        } else if local.pairing {
+            p.warning
+        } else if local.error.is_some() {
+            p.danger
+        } else {
+            p.dim
+        };
+        let local_text = if local.running {
+            "Local playback ready".to_string()
+        } else if local.pairing {
+            "Pair Spruce in Spotify".to_string()
+        } else if local.starting {
+            "Starting local playback…".to_string()
+        } else if let Some(error) = &local.error {
+            error.clone()
+        } else {
+            "Local playback offline".to_string()
+        };
+
+        let nav_item = |id: &'static str,
+                        label: &'static str,
+                        glyph: &'static str,
+                        active: bool,
+                        this_cx: &mut Context<Self>,
+                        action: fn(&mut SpruceApp, &mut Context<SpruceApp>)| {
+            let bg = if active { p.surface } else { p.panel };
+            div()
+                .id(id)
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(px(p.radius_sm))
+                .bg(bg)
+                .when(!active, |el| el.hover(|style| style.bg(p.surface_hover)))
+                .cursor_pointer()
+                .text_size(px(13.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { p.text } else { p.secondary })
+                .on_click(this_cx.listener(move |this, _, _, cx| action(this, cx)))
+                .child(
+                    div()
+                        .w(px(18.))
+                        .text_color(if active { p.accent } else { p.dim })
+                        .child(glyph),
+                )
+                .child(label)
+        };
+
+        let nav_home = nav_item("nav-home", "Home", "⌂", self.view == View::Home, cx, |this, cx| {
+            this.navigate(View::Home, cx);
+        });
+        let nav_search = nav_item(
+            "nav-search",
+            "Search",
+            "⌕",
+            self.view == View::Search,
+            cx,
+            |this, cx| {
+                this.navigate(View::Search, cx);
+            },
+        );
+        let nav_library = nav_item(
+            "nav-library",
+            "Library",
+            "▤",
+            self.view == View::Library,
+            cx,
+            |this, cx| {
+                this.navigate(View::Library, cx);
+            },
+        );
+        let liked_active = matches!(
+            &self.view,
+            View::Detail { kind, .. } if kind == "liked"
+        );
+        let nav_liked = nav_item(
+            "nav-liked",
+            "Liked Songs",
+            "♥",
+            liked_active,
+            cx,
+            |this, cx| {
+                this.open_detail("liked", "", cx);
+            },
+        );
+
+        let playlists = &self.playlists;
+        let current_detail = match &self.view {
+            View::Detail { kind, id } if kind == "playlist" => Some(id.clone()),
+            _ => None,
+        };
+        let playlist_rows: Vec<AnyElement> = playlists
+            .iter()
+            .map(|playlist| {
+                let active = current_detail.as_deref() == Some(playlist.id.as_str());
+                let id_for_click = playlist.id.clone();
+                div()
+                    .id(format!("side-playlist-{}", playlist.id))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(p.radius_sm))
+                    .bg(if active { p.surface } else { p.panel })
+                    .hover(|style| style.bg(p.surface_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_detail("playlist", id_for_click.clone(), cx);
+                    }))
+                    .child(cover(&playlist.name, 30.0, p))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(if active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active { p.text } else { p.secondary })
+                                    .text_ellipsis()
+                                    .child(playlist.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.dim)
+                                    .text_ellipsis()
+                                    .child(format!("{} tracks", playlist.total_tracks)),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let mut list = div()
+            .id("sidebar-playlists")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .flex_1()
+            .overflow_y_scroll()
+            .children(playlist_rows);
+        if self.playlists.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .text_color(p.dim)
+                    .child("Your playlists will appear here."),
+            );
+        }
+
+        div()
+            .w(px(if self.palette.compact { 206. } else { 236. }))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .p(px(12.))
+            .bg(p.panel)
+            .border_r_1()
+            .border_color(p.outline)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.))
+                    .pb(px(10.))
+                    .pt(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.))
+                            .child(
+                                div()
+                                    .size(px(26.))
+                                    .rounded(px(p.radius_sm))
+                                    .bg(linear_gradient(
+                                        135.,
+                                        linear_color_stop(p.accent, 0.0),
+                                        linear_color_stop(p.accent_hover, 1.0),
+                                    ))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(p.on_accent)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(15.))
+                                    .child("S"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Spruce"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(p.radius_sm))
+                            .bg(p.surface)
+                            .text_size(px(9.))
+                            .text_color(p.dim)
+                            .child("GPUI"),
+                    ),
+            )
+            .child(nav_home)
+            .child(nav_search)
+            .child(nav_library)
+            .child(nav_liked)
+            .child(
+                div()
+                    .px(px(8.))
+                    .pt(px(12.))
+                    .pb(px(4.))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.dim)
+                    .child("PLAYLISTS"),
+            )
+            .child(list)
+            .child(
+                div()
+                    .id("sidebar-local")
+                    .w_full()
+                    .p(px(10.))
+                    .rounded(px(p.radius_sm))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.outline)
+                    .hover(|style| style.bg(p.surface_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_drawer(cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().size(px(8.)).rounded_full().bg(local_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(11.))
+                                    .text_color(if local.error.is_some() {
+                                        p.danger
+                                    } else {
+                                        p.secondary
+                                    })
+                                    .text_ellipsis()
+                                    .child(local_text),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(p.dim)
+                                    .child("Themes"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(6.))
+                    .pt(px(2.))
+                    .child(
+                        div()
+                            .size(px(24.))
+                            .rounded_full()
+                            .bg(p.accent.opacity(0.25))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.))
+                            .text_color(p.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(
+                                profile_name
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('S')
+                                    .to_uppercase()
+                                    .to_string(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .text_color(p.secondary)
+                            .text_ellipsis()
+                            .child(profile_name),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn topbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let can_back = self.history_index > 0;
+        let can_forward = self.history_index + 1 < self.history.len();
+        let profile_name = self
+            .profile
+            .as_ref()
+            .map(|profile| profile.name().to_string())
+            .unwrap_or_else(|| "Spotify".to_string());
+        let refreshing = self.home_loading || self.search_loading || self.detail_loading;
+
+        div()
+            .h(px(64.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(20.))
+            .bg(p.bg_elevated)
+            .border_b_1()
+            .border_color(p.outline)
+            .flex_none()
+            .child(
+                div()
+                    .id("nav-back")
+                    .size(px(34.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(p.radius_sm))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.outline)
+                    .cursor_pointer()
+                    .when(can_back, |el| el.hover(|style| style.bg(p.surface_hover)))
+                    .opacity(if can_back { 1.0 } else { 0.35 })
+                    .text_size(px(16.))
+                    .child("←")
+                    .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
+            )
+            .child(
+                div()
+                    .id("nav-forward")
+                    .size(px(34.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(p.radius_sm))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.outline)
+                    .cursor_pointer()
+                    .when(can_forward, |el| el.hover(|style| style.bg(p.surface_hover)))
+                    .opacity(if can_forward { 1.0 } else { 0.35 })
+                    .text_size(px(16.))
+                    .child("→")
+                    .on_click(cx.listener(|this, _, _, cx| this.go_forward(cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .max_w(px(460.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(18.))
+                            .text_color(p.dim)
+                            .text_size(px(15.))
+                            .child("⌕"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(self.search_input.clone()),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("refresh-button")
+                    .h(px(34.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(p.radius_sm))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.outline)
+                    .hover(|style| style.bg(p.surface_hover))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(p.secondary)
+                    .when(refreshing, |el| {
+                        el.child(
+                            div()
+                                .size(px(8.))
+                                .rounded_full()
+                                .bg(p.accent)
+                                .with_animation(
+                                    "refresh-pulse",
+                                    Animation::new(Duration::from_millis(700))
+                                        .repeat()
+                                        .with_easing(ease_in_out),
+                                    |el, delta| el.opacity(0.3 + 0.7 * delta),
+                                ),
+                        )
+                    })
+                    .when(!refreshing, |el| el.child("↻"))
+                    .child("Refresh")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_home(cx))),
+            )
+            .child(
+                div()
+                    .id("themes-button")
+                    .h(px(34.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(p.radius_sm))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.outline)
+                    .hover(|style| style.bg(p.surface_hover))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(p.secondary)
+                    .child("Themes & CSS")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_drawer(cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(6.))
+                    .child(
+                        div()
+                            .size(px(30.))
+                            .rounded_full()
+                            .bg(p.accent.opacity(0.22))
+                            .border_1()
+                            .border_color(p.accent.opacity(0.5))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .child(
+                                profile_name
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('S')
+                                    .to_uppercase()
+                                    .to_string(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(profile_name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(p.dim)
+                                    .child("Spotify"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("top-signout")
+                            .h(px(30.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(p.radius_sm))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.outline)
+                            .hover(|style| style.bg(p.surface_hover))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(p.secondary)
+                            .child("Sign out")
+                            .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn section_title(&self, title: &str) -> AnyElement {
+        let p = self.palette;
+        div()
+            .text_size(px(16.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.text)
+            .child(title.to_string())
+            .into_any_element()
+    }
+
+    fn track_row(
+        &self,
+        track: &Track,
+        index: Option<usize>,
+        context_uri: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette;
+        let current = self
+            .playback
+            .as_ref()
+            .and_then(|pb| pb.item.as_ref())
+            .map(|item| item.id.clone())
+            .as_deref()
+            == Some(track.id.as_str());
+        let is_playing = current
+            && self
+                .playback
+                .as_ref()
+                .map(|pb| pb.is_playing)
+                .unwrap_or(false);
+        let track_for_click = track.clone();
+        let id = format!(
+            "track-{}-{}-{}",
+            track.id,
+            index.unwrap_or(0),
+            track.uri
+        );
+
+        div()
+            .id(id)
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .py(px(if p.compact { 5. } else { 9. }))
+            .rounded(px(p.radius_sm))
+            .bg(if current {
+                p.surface
+            } else {
+                p.panel.opacity(0.0)
+            })
+            .hover(|style| style.bg(p.surface_hover))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.play_track(track_for_click.clone(), context_uri.clone(), cx);
+            }))
+            .when_some(index, |el, index| {
+                el.child(
+                    div()
+                        .w(px(22.))
+                        .text_size(px(11.5))
+                        .text_color(if current { p.accent } else { p.dim })
+                        .child(if is_playing {
+                            "▮▮".to_string()
+                        } else {
+                            format!("{}", index + 1)
+                        }),
+                )
+            })
+            .child(cover(&track.name, if p.compact { 32. } else { 40. }, p))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if current { p.accent } else { p.text })
+                            .text_ellipsis()
+                            .child(track.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.secondary)
+                            .text_ellipsis()
+                            .child(track.artist_line()),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(190.))
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .text_color(p.dim)
+                    .text_ellipsis()
+                    .child(
+                        track
+                            .album
+                            .as_ref()
+                            .map(|album| album.name.clone())
+                            .unwrap_or_default(),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(42.))
+                    .flex_none()
+                    .text_size(px(11.))
+                    .text_color(p.dim)
+                    .child(format_duration(track.duration_ms)),
+            )
+            .into_any_element()
+    }
+
+    fn playlist_card(&self, playlist: &Playlist, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let id_for_click = playlist.id.clone();
+        div()
+            .id(format!("playlist-card-{}", playlist.id))
+            .w(px(176.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(9.))
+            .p(px(10.))
+            .rounded(px(p.radius))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.outline)
+            .hover(|style| style.bg(p.surface_hover).border_color(p.accent.opacity(0.6)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_detail("playlist", id_for_click.clone(), cx);
+            }))
+            .child(cover(&playlist.name, 154.0, p))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .px(px(2.))
+                    .pb(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_ellipsis()
+                            .child(playlist.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.dim)
+                            .text_ellipsis()
+                            .child(format!("{} tracks · {}", playlist.total_tracks, playlist.owner)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn playlist_grid(&self, playlists: &[Playlist], cx: &mut Context<Self>) -> AnyElement {
+        let rows: Vec<AnyElement> = playlists
+            .chunks(4)
+            .map(|chunk| {
+                div()
+                    .flex()
+                    .gap(px(14.))
+                    .items_start()
+                    .children(chunk.iter().map(|playlist| self.playlist_card(playlist, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn home_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let name = self
+            .profile
+            .as_ref()
+            .map(|profile| profile.name().to_string())
+            .unwrap_or_else(|| "there".to_string());
+        let hour = 18; // stable, avoids local time dependency
+        let greeting = if hour < 12 { "Good morning" } else { "Good evening" };
+
+        let recent_rows: Vec<AnyElement> = self
+            .recent
+            .iter()
+            .take(8)
+            .enumerate()
+            .map(|(index, track)| self.track_row(track, Some(index), None, cx))
+            .collect();
+
+        let first_playlists = &self.playlists[..self.playlists.len().min(4)];
+        let playlist_section = if self.playlists.is_empty() {
+            div()
+                .p(px(16.))
+                .rounded(px(p.radius))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.outline)
+                .text_size(px(12.5))
+                .text_color(p.secondary)
+                .child("No playlists yet. Press Refresh, or add a playlist in Spotify first.")
+                .into_any_element()
+        } else {
+            self.playlist_grid(first_playlists, cx)
+        };
+
+        let banner = div()
+            .relative()
+            .overflow_hidden()
+            .w_full()
+            .p(px(24.))
+            .rounded(px(p.radius))
+            .bg(linear_gradient(
+                120.,
+                linear_color_stop(p.surface, 0.0),
+                linear_color_stop(p.accent.opacity(0.22), 1.0),
+            ))
+            .border_1()
+            .border_color(p.outline)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .child("HOME"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(28.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(format!("{greeting}, {name}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(p.secondary)
+                            .child("Your music, right where you left it."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .id("play-recent")
+                            .h(px(40.))
+                            .px(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(p.radius_sm))
+                            .bg(p.accent)
+                            .hover(|style| style.bg(p.accent_hover))
+                            .cursor_pointer()
+                            .text_color(p.on_accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.))
+                            .child("▶  Play recently played")
+                            .on_click(cx.listener(|this, _, _, cx| this.play_recent(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("home-refresh")
+                            .h(px(40.))
+                            .px(px(14.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(p.radius_sm))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.outline)
+                            .hover(|style| style.bg(p.surface_hover))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(p.secondary)
+                            .child("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_home(cx))),
+                    ),
+            );
+
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .child(banner)
+            .child(self.section_title("Jump back in"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .children(recent_rows),
+            );
+        if self.recent.is_empty() {
+            content = content.child(
+                div()
+                    .p(px(18.))
+                    .rounded(px(p.radius))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.outline)
+                    .text_size(px(12.5))
+                    .text_color(p.secondary)
+                    .child("Nothing in recently played yet. Search for music or open a playlist."),
+            );
+        }
+        content
+            .child(self.section_title("Your playlists"))
+            .child(playlist_section)
+            .into_any_element()
+    }
+
+    fn search_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        if self.search_query.trim().is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .py(px(90.))
+                .child(
+                    div()
+                        .size(px(58.))
+                        .rounded_full()
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.outline)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(26.))
+                        .text_color(p.accent)
+                        .child("⌕"),
+                )
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Search Spotify"),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(p.secondary)
+                        .child("Type a song, album, artist or playlist in the bar above and press Enter."),
+                )
+                .into_any_element();
+        }
+        if self.search_loading {
+            return self.loading_block("Searching Spotify…").into_any_element();
+        }
+        let results = &self.search_results;
+        let is_empty = results.tracks.is_empty()
+            && results.playlists.is_empty()
+            && results.albums.is_empty()
+            && results.artists.is_empty();
+
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(px(22.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .child("SEARCH"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(26.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(format!("Results for “{}”", self.search_query)),
+                    ),
+            );
+
+        if is_empty {
+            column = column.child(
+                div()
+                    .p(px(20.))
+                    .rounded(px(p.radius))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.outline)
+                    .text_size(px(13.))
+                    .text_color(p.secondary)
+                    .child("No matches. Try a different search."),
+            );
+        }
+
+        if !results.tracks.is_empty() {
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(self.section_title("Songs"))
+                    .children(
+                        results
+                            .tracks
+                            .iter()
+                            .enumerate()
+                            .map(|(index, track)| self.track_row(track, Some(index), None, cx)),
+                    ),
+            );
+        }
+        if !results.artists.is_empty() {
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(self.section_title("Artists"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .children(results.artists.iter().map(|artist| {
+                                let id_for_click = artist.id.clone();
+                                div()
+                                    .id(format!("artist-card-{}", artist.id))
+                                    .w(px(176.))
+                                    .p(px(12.))
+                                    .rounded(px(p.radius))
+                                    .bg(p.panel)
+                                    .border_1()
+                                    .border_color(p.outline)
+                                    .hover(|style| style.bg(p.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_detail("artist", id_for_click.clone(), cx);
+                                    }))
+                                    .child(cover(&artist.name, 120.0, p))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_ellipsis()
+                                            .child(artist.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.dim)
+                                            .child(if artist.followers > 0 {
+                                                format!("{} followers", artist.followers)
+                                            } else {
+                                                "Artist".to_string()
+                                            }),
+                                    )
+                                    .into_any_element()
+                            })),
+                    ),
+            );
+        }
+        if !results.albums.is_empty() {
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(self.section_title("Albums"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .children(results.albums.iter().map(|album| {
+                                let id_for_click = album.id.clone();
+                                div()
+                                    .id(format!("album-card-{}", album.id))
+                                    .w(px(176.))
+                                    .p(px(10.))
+                                    .rounded(px(p.radius))
+                                    .bg(p.panel)
+                                    .border_1()
+                                    .border_color(p.outline)
+                                    .hover(|style| style.bg(p.surface_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_detail("album", id_for_click.clone(), cx);
+                                    }))
+                                    .child(cover(&album.name, 154.0, p))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_ellipsis()
+                                            .child(album.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.dim)
+                                            .text_ellipsis()
+                                            .child(album.release_date.get(..4).unwrap_or("").to_string()),
+                                    )
+                                    .into_any_element()
+                            })),
+                    ),
+            );
+        }
+        if !results.playlists.is_empty() {
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(self.section_title("Playlists"))
+                    .child(self.playlist_grid(&results.playlists[..results.playlists.len().min(8)], cx)),
+            );
+        }
+        column.into_any_element()
+    }
+
+    fn library_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let liked_card = div()
+            .id("liked-songs-card")
+            .w_full()
+            .p(px(18.))
+            .rounded(px(p.radius))
+            .bg(linear_gradient(
+                120.,
+                linear_color_stop(p.accent.opacity(0.35), 0.0),
+                linear_color_stop(p.surface, 1.0),
+            ))
+            .border_1()
+            .border_color(p.outline)
+            .hover(|style| style.bg(p.surface_hover))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .on_click(cx.listener(|this, _, _, cx| this.open_detail("liked", "", cx)))
+            .child(
+                div()
+                    .size(px(64.))
+                    .rounded(px(p.radius_sm))
+                    .bg(p.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(p.on_accent)
+                    .text_size(px(30.))
+                    .child("♥"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Liked Songs"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.secondary)
+                            .child("Your saved collection from Spotify"),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.accent)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Open →"),
+            );
+
+        let body = if self.playlists.is_empty() {
+            div()
+                .p(px(18.))
+                .rounded(px(p.radius))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.outline)
+                .text_size(px(13.))
+                .text_color(p.secondary)
+                .child("No playlists loaded yet. Refresh or sign in again.")
+                .into_any_element()
+        } else {
+            self.playlist_grid(&self.playlists, cx)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .child("LIBRARY"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(26.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Your Library"),
+                    ),
+            )
+            .child(liked_card)
+            .child(self.section_title("Playlists"))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn detail_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        if self.detail_loading {
+            return self.loading_block("Loading…").into_any_element();
+        }
+        if self.detail.is_none() {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .items_start()
+                .child(self.section_title("Could not load this view"))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(p.secondary)
+                        .child("Check your connection and try again."),
+                )
+                .child(
+                    div()
+                        .id("detail-retry")
+                        .px(px(14.))
+                        .py(px(8.))
+                        .rounded(px(p.radius_sm))
+                        .bg(p.accent)
+                        .text_color(p.on_accent)
+                        .cursor_pointer()
+                        .child("Retry")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let View::Detail { kind, id } = this.view.clone() {
+                                this.detail_key = None;
+                                this.load_detail(kind, id, cx);
+                            }
+                        })),
+                )
+                .into_any_element();
+        }
+        let detail = self.detail.as_ref().expect("detail checked above");
+
+        let context_uri = detail.context_uri.clone();
+        let cover_size = if p.compact { 144. } else { 176. };
+        let header = div()
+            .flex()
+            .items_end()
+            .gap(px(22.))
+            .child(cover(&detail.title, cover_size, p))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .child(detail.kind.to_uppercase()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(34.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_ellipsis()
+                            .child(detail.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(p.secondary)
+                            .child(detail.subtitle.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .pt(px(8.))
+                            .child(
+                                div()
+                                    .id("detail-play")
+                                    .h(px(40.))
+                                    .px(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(p.radius_sm))
+                                    .bg(p.accent)
+                                    .hover(|style| style.bg(p.accent_hover))
+                                    .cursor_pointer()
+                                    .text_color(p.on_accent)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(13.))
+                                    .child("▶  Play")
+                                    .on_click(cx.listener(|this, _, _, cx| this.play_detail(cx))),
+                            )
+                            .child(
+                                div()
+                                    .id("detail-refresh")
+                                    .h(px(40.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(p.radius_sm))
+                                    .bg(p.panel)
+                                    .border_1()
+                                    .border_color(p.outline)
+                                    .hover(|style| style.bg(p.surface_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(p.secondary)
+                                    .child("Reload")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let View::Detail { kind, id } = this.view.clone() {
+                                            this.detail_key = None;
+                                            this.load_detail(kind, id, cx);
+                                        }
+                                    })),
+                            ),
+                    ),
+            );
+
+        let tracks: Vec<AnyElement> = detail
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| self.track_row(track, Some(index), context_uri.clone(), cx))
+            .collect();
+
+        let tracks_section = if tracks.is_empty() {
+            div()
+                .p(px(18.))
+                .rounded(px(p.radius))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.outline)
+                .text_size(px(13.))
+                .text_color(p.secondary)
+                .child("No tracks to show here.")
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .children(tracks)
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(22.))
+            .child(header)
+            .child(self.section_title("Tracks"))
+            .child(tracks_section)
+            .into_any_element()
+    }
+
+    fn loading_block(&self, label: &str) -> AnyElement {
+        let p = self.palette;
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .py(px(90.))
+            .text_color(p.secondary)
+            .text_size(px(13.))
+            .child(
+                div()
+                    .size(px(10.))
+                    .rounded_full()
+                    .bg(p.accent)
+                    .with_animation(
+                        "loading-pulse",
+                        Animation::new(Duration::from_millis(700))
+                            .repeat()
+                            .with_easing(ease_in_out),
+                        |el, delta| el.opacity(0.3 + 0.7 * delta),
+                    ),
+            )
+            .child(label.to_string())
+            .into_any_element()
+    }
+
+    fn content_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let view = self.view.clone();
+        let body = match view {
+            View::Home => self.home_view(cx),
+            View::Search => self.search_view(cx),
+            View::Library => self.library_view(cx),
+            View::Detail { .. } => self.detail_view(cx),
+        };
+        let p = self.palette;
+        let padding = if p.compact { 18. } else { 28. };
+        div()
+            .id("content-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(
+                div().p(px(padding)).w_full().child(
+                    div().child(body).with_animation(
+                        "content-transition",
+                        Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
+                        |el, delta| el.opacity(delta),
+                    ),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn progress_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let duration = self
+            .playback
+            .as_ref()
+            .and_then(|pb| pb.item.as_ref())
+            .map(|track| track.duration_ms)
+            .unwrap_or(0);
+        let progress = self
+            .playback
+            .as_ref()
+            .map(|pb| pb.progress_ms)
+            .unwrap_or(0)
+            .min(duration.max(1));
+        let fraction = if duration > 0 {
+            (progress as f32 / duration as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let entity = cx.entity();
+        div()
+            .w_full()
+            .h(px(16.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let track = Bounds::new(
+                            point(bounds.left(), bounds.center().y - px(2.)),
+                            size(bounds.size.width, px(4.)),
+                        );
+                        window.paint_quad(quad(
+                            track,
+                            px(2.),
+                            p.surface_active,
+                            px(0.),
+                            transparent_black(),
+                            Default::default(),
+                        ));
+                        if fraction > 0.0 {
+                            let fill = Bounds::new(
+                                track.origin,
+                                size(bounds.size.width * fraction, track.size.height),
+                            );
+                            window.paint_quad(quad(
+                                fill,
+                                px(2.),
+                                p.accent,
+                                px(0.),
+                                transparent_black(),
+                                Default::default(),
+                            ));
+                        }
+                        let thumb_x = bounds.left() + bounds.size.width * fraction;
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(thumb_x - px(5.), bounds.center().y - px(5.)),
+                                size(px(10.), px(10.)),
+                            ),
+                            px(5.),
+                            p.accent,
+                            px(0.),
+                            transparent_black(),
+                            Default::default(),
+                        ));
+                        let entity = entity.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, _, _, cx| {
+                            if bounds.contains(&event.position) {
+                                let fraction = ((event.position.x - bounds.left())
+                                    / bounds.size.width)
+                                    .clamp(0.0, 1.0);
+                                let _ = entity.update(cx, |this, cx| {
+                                    this.seek_fraction(fraction, cx);
+                                });
+                            }
+                        });
+                    },
+                )
+                .w_full()
+                .h(px(16.)),
+            )
+            .into_any_element()
+    }
+
+    fn volume_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let fraction = (self.volume as f32 / 100.0).clamp(0.0, 1.0);
+        let entity = cx.entity();
+        div()
+            .w(px(92.))
+            .h(px(16.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let track = Bounds::new(
+                            point(bounds.left(), bounds.center().y - px(2.)),
+                            size(bounds.size.width, px(4.)),
+                        );
+                        window.paint_quad(quad(
+                            track,
+                            px(2.),
+                            p.surface_active,
+                            px(0.),
+                            transparent_black(),
+                            Default::default(),
+                        ));
+                        if fraction > 0.0 {
+                            let fill = Bounds::new(
+                                track.origin,
+                                size(bounds.size.width * fraction, track.size.height),
+                            );
+                            window.paint_quad(quad(
+                                fill,
+                                px(2.),
+                                p.accent,
+                                px(0.),
+                                transparent_black(),
+                                Default::default(),
+                            ));
+                        }
+                        let thumb_x = bounds.left() + bounds.size.width * fraction;
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(thumb_x - px(4.), bounds.center().y - px(4.)),
+                                size(px(8.), px(8.)),
+                            ),
+                            px(4.),
+                            p.accent,
+                            px(0.),
+                            transparent_black(),
+                            Default::default(),
+                        ));
+                        let entity = entity.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, _, _, cx| {
+                            if bounds.contains(&event.position) {
+                                let fraction = ((event.position.x - bounds.left())
+                                    / bounds.size.width)
+                                    .clamp(0.0, 1.0);
+                                let _ = entity.update(cx, |this, cx| {
+                                    this.set_volume_fraction(fraction, cx);
+                                });
+                            }
+                        });
+                    },
+                )
+                .w_full()
+                .h(px(16.)),
+            )
+            .into_any_element()
+    }
+
+    fn device_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let devices = self.effective_devices();
+        let active_id = self
+            .playback
+            .as_ref()
+            .and_then(|pb| pb.device.as_ref())
+            .map(|device| device.id.clone());
+        let preferred = self.preferred_device_id.clone();
+
+        let rows: Vec<AnyElement> = devices
+            .into_iter()
+            .map(|device| {
+                let is_active = active_id.as_deref() == Some(device.id.as_str());
+                let is_preferred = preferred.as_deref() == Some(device.id.as_str());
+                let is_local = device.id == self.local.device_id;
+                let device_for_click = device.clone();
+                div()
+                    .id(format!("device-{}", device.id))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .p(px(10.))
+                    .rounded(px(p.radius_sm))
+                    .bg(if is_preferred || is_active {
+                        p.surface
+                    } else {
+                        p.panel
+                    })
+                    .hover(|style| style.bg(p.surface_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_device(device_for_click.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .rounded(px(p.radius_sm))
+                            .bg(if is_local {
+                                p.accent.opacity(0.18)
+                            } else {
+                                p.surface_active
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(if is_local { p.accent } else { p.secondary })
+                            .child(if is_local { "S" } else { "♫" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_ellipsis()
+                                    .child(device.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.dim)
+                                    .child(if is_local {
+                                        "This computer · local playback".to_string()
+                                    } else if is_active {
+                                        format!("{} · active", device.kind)
+                                    } else {
+                                        device.kind.clone()
+                                    }),
+                            ),
+                    )
+                    .when(is_active || is_preferred, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(p.accent)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if is_active { "ACTIVE" } else { "SELECTED" }),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("device-menu")
+            .absolute()
+            .right(px(20.))
+            .bottom(px(96.))
+            .w(px(310.))
+            .p(px(10.))
+            .rounded(px(p.radius))
+            .bg(p.bg_elevated)
+            .border_1()
+            .border_color(p.outline)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.dim)
+                            .child("PLAYBACK DEVICE"),
+                    )
+                    .child(
+                        div()
+                            .id("devices-refresh")
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(p.radius_sm))
+                            .bg(p.surface)
+                            .hover(|style| style.bg(p.surface_hover))
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(p.secondary)
+                            .child("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_devices(cx))),
+                    ),
+            )
+            .children(rows)
+            .when(devices_empty(&self.devices, &self.local), |el| {
+                el.child(
+                    div()
+                        .p(px(10.))
+                        .text_size(px(12.))
+                        .text_color(p.dim)
+                        .child("No devices found. Open Spotify somewhere, or start local playback from Themes."),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn player_footer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let track = self
+            .playback
+            .as_ref()
+            .and_then(|pb| pb.item.as_ref())
+            .cloned();
+        let is_playing = self
+            .playback
+            .as_ref()
+            .map(|pb| pb.is_playing)
+            .unwrap_or(false);
+        let shuffle = self
+            .playback
+            .as_ref()
+            .map(|pb| pb.shuffle_state)
+            .unwrap_or(false);
+        let repeat = self
+            .playback
+            .as_ref()
+            .map(|pb| pb.repeat_state.clone())
+            .unwrap_or_else(|| "off".to_string());
+        let progress = self
+            .playback
+            .as_ref()
+            .map(|pb| pb.progress_ms)
+            .unwrap_or(0);
+        let duration = track
+            .as_ref()
+            .map(|track| track.duration_ms)
+            .unwrap_or(0);
+
+        let device_label = self
+            .playback
+            .as_ref()
+            .and_then(|pb| pb.device.as_ref())
+            .map(|device| device.name.clone())
+            .or_else(|| self.local.running.then(|| self.local.device_name.clone()))
+            .unwrap_or_else(|| "No device".to_string());
+
+        let track_info = if let Some(track) = &track {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .flex_1()
+                .min_w(px(0.))
+                .child(cover(&track.name, 52.0, p))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_ellipsis()
+                                .child(track.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.secondary)
+                                .text_ellipsis()
+                                .child(track.artist_line()),
+                        ),
+                )
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .flex_1()
+                .min_w(px(0.))
+                .child(cover("Spruce", 52.0, p))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Nothing playing"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.dim)
+                                .child("Pick a track to start listening"),
+                        ),
+                )
+        };
+
+        let control_button = |id: &'static str,
+                              label: String,
+                              active: bool,
+                              size_px: f32,
+                              this_cx: &mut Context<Self>,
+                              action: fn(&mut SpruceApp, &mut Context<SpruceApp>)| {
+            div()
+                .id(id)
+                .size(px(size_px))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(if active { p.surface } else { p.panel.opacity(0.0) })
+                .hover(|style| style.bg(p.surface_hover))
+                .cursor_pointer()
+                .text_color(if active { p.accent } else { p.secondary })
+                .text_size(px(14.))
+                .on_click(this_cx.listener(move |this, _, _, cx| action(this, cx)))
+                .child(label)
+        };
+
+        let shuffle_btn = control_button("btn-shuffle", "⤨".to_string(), shuffle, 32.0, cx, |this, cx| {
+            this.toggle_shuffle(cx);
+        });
+        let previous_btn =
+            control_button("btn-previous", "⏮".to_string(), false, 32.0, cx, |this, cx| {
+                this.previous_track(cx);
+            });
+        let next_btn = control_button("btn-next", "⏭".to_string(), false, 32.0, cx, |this, cx| {
+            this.next_track(cx);
+        });
+        let repeat_active = repeat != "off";
+        let repeat_label = if repeat == "track" {
+            "🔂"
+        } else {
+            "🔁"
+        };
+        let repeat_btn = control_button(
+            "btn-repeat",
+            repeat_label.to_string(),
+            repeat_active,
+            32.0,
+            cx,
+            |this, cx| this.cycle_repeat(cx),
+        );
+        let play_btn = div()
+            .id("btn-play")
+            .size(px(42.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(p.accent)
+            .hover(|style| style.bg(p.accent_hover))
+            .cursor_pointer()
+            .text_color(p.on_accent)
+            .text_size(px(15.))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_play_pause(cx)))
+            .child(if is_playing { "❚❚" } else { "▶" });
+
+        let progress_bar = self.progress_bar(cx);
+        let volume_bar = self.volume_bar(cx);
+
+        let transport = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .flex_1()
+            .max_w(px(520.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(shuffle_btn)
+                    .child(previous_btn)
+                    .child(play_btn)
+                    .child(next_btn)
+                    .child(repeat_btn),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .text_size(px(10.5))
+                            .text_color(p.dim)
+                            .child(format_duration(progress)),
+                    )
+                    .child(div().flex_1().child(progress_bar))
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .text_size(px(10.5))
+                            .text_color(p.dim)
+                            .flex()
+                            .justify_end()
+                            .child(format_duration(duration)),
+                    ),
+            );
+
+        let menu_open = self.device_menu_open;
+        let device_menu = if menu_open {
+            Some(self.device_menu(cx))
+        } else {
+            None
+        };
+
+        let footer_inner = div()
+            .relative()
+            .h(px(92.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .px(px(20.))
+            .py(px(12.))
+            .bg(p.panel)
+            .border_t_1()
+            .border_color(p.outline)
+            .child(div().w(px(230.)).min_w(px(0.)).flex().items_center().child(track_info))
+            .child(div().flex_1().flex().justify_center().child(transport))
+            .child(
+                div()
+                    .w(px(300.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .id("btn-mute")
+                            .size(px(30.))
+                            .rounded(px(p.radius_sm))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(p.surface)
+                            .hover(|style| style.bg(p.surface_hover))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(if self.muted { p.danger } else { p.secondary })
+                            .child(if self.muted { "MUTE" } else { "VOL" })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
+                    )
+                    .child(volume_bar)
+                    .child(
+                        div()
+                            .w(px(30.))
+                            .text_size(px(10.5))
+                            .text_color(p.dim)
+                            .child(format!("{}%", self.volume)),
+                    )
+                    .child(
+                        div()
+                            .id("device-button")
+                            .h(px(34.))
+                            .max_w(px(130.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .rounded(px(p.radius_sm))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.outline)
+                            .hover(|style| style.bg(p.surface_hover))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(p.secondary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.device_menu_open = !this.device_menu_open;
+                                if this.device_menu_open {
+                                    this.refresh_devices(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child("▣")
+                            .child(
+                                div()
+                                    .text_ellipsis()
+                                    .child(device_label),
+                            ),
+                    ),
+            );
+
+        let mut outer = div().relative().flex_none().child(footer_inner);
+        if let Some(menu) = device_menu {
+            outer = outer.child(menu);
+        }
+        outer.into_any_element()
+    }
+
+    fn drawer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let themes = &self.themes;
+        let theme_hashes = &self.theme_hashes;
+        let snippets = &self.snippets;
+        let selected_theme = &self.selected_theme;
+        let enabled = &self.enabled_snippets;
+        let local = &self.local;
+
+        let theme_cards: Vec<AnyElement> = themes
+            .iter()
+            .map(|theme| {
+                let active = theme.name == *selected_theme;
+                let preview = theme_hashes
+                    .iter()
+                    .find(|(name, _)| name == &theme.name)
+                    .map(|(_, palette)| *palette)
+                    .unwrap_or(p);
+                let name = theme.name.clone();
+                div()
+                    .id(format!("theme-card-{}", theme.name))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(10.))
+                    .rounded(px(p.radius_sm))
+                    .bg(if active { p.surface } else { p.panel })
+                    .border_1()
+                    .border_color(if active { p.accent } else { p.outline })
+                    .hover(|style| style.bg(p.surface_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_theme(name.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(56.))
+                            .rounded(px(preview.radius_sm.min(6.)))
+                            .bg(preview.bg)
+                            .border_1()
+                            .border_color(preview.outline)
+                            .flex()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(px(28.))
+                                    .h_full()
+                                    .bg(preview.panel)
+                                    .border_r_1()
+                                    .border_color(preview.outline)
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .pt(px(8.))
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .size(px(10.))
+                                            .rounded_full()
+                                            .bg(preview.accent),
+                                    )
+                                    .child(div().w(px(14.)).h(px(3.)).bg(preview.secondary)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .p(px(8.))
+                                    .child(
+                                        div()
+                                            .w(px(54.))
+                                            .h(px(7.))
+                                            .rounded(px(2.))
+                                            .bg(preview.text.opacity(0.85)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(38.))
+                                            .h(px(4.))
+                                            .rounded(px(2.))
+                                            .bg(preview.dim),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(60.))
+                                            .h(px(12.))
+                                            .rounded(px(3.))
+                                            .bg(preview.accent),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_ellipsis()
+                                    .child(theme.name.clone()),
+                            )
+                            .when(active, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.accent)
+                                        .child("✓"),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let snippet_rows: Vec<AnyElement> = if snippets.is_empty() {
+            vec![div()
+                .text_size(px(12.))
+                .text_color(p.dim)
+                .child("No snippets found in ~/.config/spruce/snippets.")
+                .into_any_element()]
+        } else {
+            snippets
+                .iter()
+                .map(|snippet| {
+                    let on = enabled.contains(&snippet.name);
+                    let name = snippet.name.clone();
+                    div()
+                        .id(format!("snippet-{}", snippet.name))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .px(px(10.))
+                        .py(px(9.))
+                        .rounded(px(p.radius_sm))
+                        .bg(p.surface)
+                        .hover(|style| style.bg(p.surface_hover))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_snippet(name.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(p.text)
+                                .child(snippet.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(34.))
+                                .h(px(18.))
+                                .p(px(2.))
+                                .rounded_full()
+                                .bg(if on { p.accent } else { p.surface_active })
+                                .flex()
+                                .items_center()
+                                .when(on, |el| el.justify_end())
+                                .child(
+                                    div()
+                                        .size(px(14.))
+                                        .rounded_full()
+                                        .bg(if on { p.on_accent } else { p.secondary }),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        };
+
+        let local_color = if local.running {
+            p.accent
+        } else if local.pairing {
+            p.warning
+        } else if local.error.is_some() {
+            p.danger
+        } else {
+            p.dim
+        };
+        let local_message = if local.running {
+            "Ready. The Spruce device is available in Spotify Connect and used for playback."
+        } else if local.pairing {
+            "Pair once: in the Spotify app open Connect → Devices → Spruce, then return here."
+        } else if local.starting {
+            "Starting the embedded Soloist player…"
+        } else if let Some(error) = &local.error {
+            error.as_str()
+        } else {
+            "Local playback is idle. Sign in to start Soloist."
+        };
+
+        let soloist_hint = "Paste a spak_ key to authenticate the embedded Soloist player. \
+                             The key is stored with 0600 permissions in ~/.config/spruce/soloist-key.";
+
+        let account = self
+            .profile
+            .as_ref()
+            .map(|profile| (profile.name().to_string(), profile.email.clone()))
+            .unwrap_or_else(|| ("Spotify".to_string(), String::new()));
+
+        let drawer_body = div()
+            .flex_1()
+            .min_h(px(0.))
+            .id("drawer-scroll")
+            .overflow_y_scroll()
+            .p(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .child("APPEARANCE"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Themes"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.dim)
+                            .child("CSS variables are read from ~/.config/spruce/themes/*.css"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(theme_cards),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("open-themes-folder")
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(p.radius_sm))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.outline)
+                            .hover(|style| style.bg(p.surface_hover))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(p.secondary)
+                            .child("Open themes folder")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_css_folder("themes", cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("reload-css")
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(p.radius_sm))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.outline)
+                            .hover(|style| style.bg(p.surface_hover))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(p.secondary)
+                            .child("Reload CSS")
+                            .on_click(cx.listener(|this, _, _, cx| this.reload_css(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Snippets"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.dim)
+                            .child("Small CSS add-ons applied on top of the selected theme."),
+                    ),
+            )
+            .child(div().flex().flex_col().gap(px(6.)).children(snippet_rows))
+            .child(
+                div()
+                    .id("open-snippets-folder")
+                    .self_start()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(p.radius_sm))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.outline)
+                    .hover(|style| style.bg(p.surface_hover))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(p.secondary)
+                    .child("Open snippets folder")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_css_folder("snippets", cx);
+                    })),
+            )
+            .child(div().w_full().h(px(1.)).bg(p.outline))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Local playback (Soloist)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().size(px(8.)).rounded_full().bg(local_color))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.text)
+                                            .child(if local.running {
+                                                "Ready on this computer"
+                                            } else if local.pairing {
+                                                "Waiting for pairing"
+                                            } else if local.starting {
+                                                "Starting…"
+                                            } else {
+                                                "Not running"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.dim)
+                                            .line_height(px(16.))
+                                            .child(local_message.to_string()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.dim)
+                            .line_height(px(16.))
+                            .child(soloist_hint),
+                    )
+                    .child(self.soloist_key_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("save-soloist-key")
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .rounded(px(p.radius_sm))
+                                    .bg(p.accent)
+                                    .hover(|style| style.bg(p.accent_hover))
+                                    .cursor_pointer()
+                                    .text_color(p.on_accent)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(12.))
+                                    .child("Save key & restart")
+                                    .on_click(cx.listener(|this, _, _, cx| this.save_soloist_key(cx))),
+                            )
+                            .when(!local.running && !local.starting && !local.pairing, |el| {
+                                el.child(
+                                    div()
+                                        .id("start-local-player")
+                                        .px(px(12.))
+                                        .py(px(8.))
+                                        .rounded(px(p.radius_sm))
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.outline)
+                                        .hover(|style| style.bg(p.surface_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .text_color(p.secondary)
+                                        .child("Start player")
+                                        .on_click(cx.listener(|this, _, _, cx| this.start_local(cx))),
+                                )
+                            }),
+                    ),
+            )
+            .child(div().w_full().h(px(1.)).bg(p.outline))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Account"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(account.0),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.dim)
+                                    .child(if account.1.is_empty() {
+                                        "Spotify account".to_string()
+                                    } else {
+                                        account.1
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.dim)
+                            .child(format!(
+                                "Redirect URI: {}",
+                                crate::backend::core::REDIRECT_URI
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("drawer-refresh")
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .rounded(px(p.radius_sm))
+                                    .bg(p.surface)
+                                    .border_1()
+                                    .border_color(p.outline)
+                                    .hover(|style| style.bg(p.surface_hover))
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(p.secondary)
+                                    .child("Refresh library")
+                                    .on_click(cx.listener(|this, _, _, cx| this.refresh_home(cx))),
+                            )
+                            .child(
+                                div()
+                                    .id("drawer-signout")
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .rounded(px(p.radius_sm))
+                                    .bg(p.danger.opacity(0.14))
+                                    .border_1()
+                                    .border_color(p.danger.opacity(0.4))
+                                    .hover(|style| style.bg(p.danger.opacity(0.22)))
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(p.danger)
+                                    .child("Sign out")
+                                    .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                            ),
+                    ),
+            );
+
+        let panel = div()
+            .id("theme-drawer")
+            .absolute()
+            .top(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
+            .w(px(420.))
+            .bg(p.bg_elevated)
+            .border_l_1()
+            .border_color(p.outline)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(60.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(18.))
+                    .border_b_1()
+                    .border_color(p.outline)
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Themes & CSS"),
+                    )
+                    .child(
+                        div()
+                            .id("close-drawer")
+                            .size(px(30.))
+                            .rounded(px(p.radius_sm))
+                            .bg(p.surface)
+                            .hover(|style| style.bg(p.surface_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(15.))
+                            .child("×")
+                            .on_click(cx.listener(|this, _, _, cx| this.close_drawer(cx))),
+                    ),
+            )
+            .child(drawer_body);
+
+        let os = self.drawer_seq;
+        let p2 = p;
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
+            .child(
+                div()
+                    .id(format!("drawer-backdrop-{}", os))
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .bg(rgba(0x00000080))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_drawer(cx))),
+            )
+            .child(
+                panel
+                    .with_animation(
+                        format!("drawer-in-{}", os),
+                        Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
+                        |el, delta| {
+                            let _ = p2;
+                            el.opacity(delta).ml(px((1.0 - delta) * 36.0))
+                        },
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn toast_view(&self) -> Option<AnyElement> {
+        let toast = self.toast.as_ref()?;
+        let p = self.palette;
+        let color = if toast.error { p.danger } else { p.accent };
+        Some(
+            div()
+                .id(format!("toast-{}", self.toast_seq))
+                .absolute()
+                .bottom(px(112.))
+                .left(px(0.))
+                .right(px(0.))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .px(px(16.))
+                        .py(px(11.))
+                        .rounded(px(p.radius_sm))
+                        .bg(p.bg_elevated)
+                        .border_1()
+                        .border_color(color.opacity(0.6))
+                        .shadow_lg()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(div().size(px(8.)).rounded_full().bg(color))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(if toast.error { p.danger } else { p.text })
+                                .child(toast.message.clone()),
+                        ),
+                )
+                .with_animation(
+                    format!("toast-anim-{}", self.toast_seq),
+                    Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 8.0)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn shell_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let sidebar = self.sidebar(cx);
+        let topbar = self.topbar(cx);
+        let content = self.content_view(cx);
+        let footer = self.player_footer(cx);
+        let drawer = if self.drawer_open {
+            Some(self.drawer(cx))
+        } else {
+            None
+        };
+        let toast = self.toast_view();
+
+        let mut shell = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(p.bg)
+            .text_color(p.text)
+            .font_family(p.font())
+            .text_size(px(13.))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(topbar)
+                            .child(content),
+                    ),
+            )
+            .child(footer);
+
+        if let Some(toast) = toast {
+            shell = shell.child(toast);
+        }
+        if let Some(drawer) = drawer {
+            shell = shell.child(drawer);
+        }
+        shell.into_any_element()
+    }
+}
+
+impl Render for SpruceApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let root = div()
+            .size_full()
+            .relative()
+            .bg(p.bg)
+            .text_color(p.text)
+            .font_family(p.font())
+            .child(if self.auth_logged_in {
+                self.shell_view(cx)
+            } else {
+                self.login_view(cx)
+            });
+        root
+    }
+}
+
+fn cover(seed: &str, size_px: f32, p: Palette) -> Div {
+    let hash = seed_hash(seed);
+    let r = ((hash >> 16) & 0xff) as f32 / 255.0;
+    let g = ((hash >> 8) & 0xff) as f32 / 255.0;
+    let b = (hash & 0xff) as f32 / 255.0;
+    let raw = Rgba {
+        r: 0.25 + r * 0.45,
+        g: 0.25 + g * 0.45,
+        b: 0.25 + b * 0.45,
+        a: 1.0,
+    };
+    let start = mix(raw, p.accent, 0.25);
+    let end = mix(raw, p.bg, 0.45);
+    let initial = seed
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('S')
+        .to_uppercase()
+        .to_string();
+    div()
+        .size(px(size_px))
+        .flex_none()
+        .rounded(px(p.radius_sm))
+        .bg(linear_gradient(
+            135.,
+            linear_color_stop(start, 0.0),
+            linear_color_stop(end, 1.0),
+        ))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_size(px(size_px * 0.34))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgba(0xffffffff))
+                .child(initial),
+        )
+}
+
+fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: a.r * (1.0 - t) + b.r * t,
+        g: a.g * (1.0 - t) + b.g * t,
+        b: a.b * (1.0 - t) + b.b * t,
+        a: a.a * (1.0 - t) + b.a * t,
+    }
+}
+
+fn seed_hash(text: &str) -> u32 {
+    let mut hash: u32 = 2166136261;
+    for byte in text.bytes() {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    hash
+}
+
+fn format_duration(ms: u64) -> String {
+    let total_seconds = ms / 1000;
+    let minutes = total_seconds / 60;
+    let seconds = total_seconds % 60;
+    format!("{minutes}:{seconds:02}")
+}
+
+
+fn devices_empty(devices: &[Device], local: &LocalStatus) -> bool {
+    devices.is_empty() && !(local.running || local.starting || local.pairing)
+}

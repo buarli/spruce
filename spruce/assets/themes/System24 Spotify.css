@@ -1,0 +1,113 @@
+/* System24 Spotify: TUI-style black/grey panels with Spotify green.
+   Inspired by refact0r/system24 (DM Mono, square corners, visible borders). */
+@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@300;400;500&display=swap');
+
+:root {
+  --bg: #141414;
+  --bg-elevated: #141414;
+  --panel: #141414;
+  --surface: #1d1d1d;
+  --surface-hover: #262626;
+  --surface-active: #303030;
+  --outline: #303030;
+  --text: #eeeeee;
+  --secondary: #bebebe;
+  --dim: #808080;
+  --accent: #1db954;
+  --accent-hover: #1ed760;
+  --on-accent: #0a0a0a;
+  --danger: #e586a5;
+  --warning: #cbaa4b;
+  --radius: 0px;
+  --radius-sm: 0px;
+  --font-ui: 'DM Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  --font-mono: 'DM Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  --font-weight: 300;
+  --letter-spacing: -0.05ch;
+  --shadow: none;
+}
+
+body {
+  font-family: var(--font-ui);
+  font-weight: var(--font-weight);
+  letter-spacing: var(--letter-spacing);
+}
+
+.sidebar {
+  border-right: 2px solid var(--outline);
+}
+
+.topbar {
+  border-bottom: 2px solid var(--outline);
+}
+
+.player {
+  border-top: 2px solid var(--outline);
+}
+
+.card,
+.track-row,
+.playlist-row,
+.top-result,
+.search-input,
+.btn,
+.icon-btn,
+.device-menu,
+.drawer,
+.login-card,
+.toast,
+.badge,
+.cover,
+.avatar,
+input,
+textarea,
+select,
+button {
+  border-radius: 0 !important;
+}
+
+.card,
+.login-card,
+.drawer,
+.device-menu,
+.top-result {
+  border: 2px solid var(--outline);
+}
+
+.card:hover,
+.playlist-row:hover,
+.track-row:hover {
+  border-color: var(--accent);
+}
+
+.section-title,
+.nav-label,
+.sidebar-heading,
+.field-label,
+.brand-sub,
+.eyebrow {
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.card {
+  background: var(--panel);
+}
+
+.btn,
+.icon-btn {
+  border: 1px solid var(--outline);
+}
+
+.btn:hover,
+.icon-btn:hover {
+  border-color: var(--accent);
+}
+
+.btn-primary {
+  border-color: var(--accent);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--outline);
+}

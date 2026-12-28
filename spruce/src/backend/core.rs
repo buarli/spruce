@@ -1,0 +1,804 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use rand::{distributions::Alphanumeric, Rng};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use super::css::{self, CssFile};
+use super::local::{LocalPlayer, LocalStatus};
+use super::models::*;
+use super::write_atomic;
+
+pub const REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
+const SCOPES: &str = "user-read-private user-read-email user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private user-library-read user-read-recently-played streaming";
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AuthStatus {
+    pub logged_in: bool,
+    pub client_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Token {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: u64,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: u64,
+}
+
+pub struct Backend {
+    pub config_dir: PathBuf,
+    pub http: reqwest::blocking::Client,
+    token: Mutex<Option<Token>>,
+    pub local: Arc<LocalPlayer>,
+    cache_path: PathBuf,
+    detail_dir: PathBuf,
+    details: Mutex<HashMap<String, DetailData>>,
+}
+
+impl Backend {
+    pub fn new() -> Arc<Self> {
+        let config_dir = config_root();
+        let _ = fs::create_dir_all(&config_dir);
+        css::seed_defaults(&config_dir);
+        let detail_dir = config_dir.join("cache").join("details");
+        let _ = fs::create_dir_all(&detail_dir);
+        let token = load_token(&config_dir);
+        let has_token = token.is_some();
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .user_agent("Spruce/0.2 (native GPUI)")
+            .build()
+            .expect("failed to build HTTP client");
+        let local = Arc::new(LocalPlayer::new(config_dir.clone()));
+        if has_token {
+            local.start();
+        }
+        Arc::new(Self {
+            cache_path: config_dir.join("cache.json"),
+            config_dir,
+            http,
+            token: Mutex::new(token),
+            local,
+            detail_dir,
+            details: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn auth_status(&self) -> AuthStatus {
+        AuthStatus {
+            logged_in: self.token.lock().ok().is_some_and(|token| token.is_some()),
+            client_id: effective_client_id(&self.config_dir),
+        }
+    }
+
+    pub fn local_status(&self) -> LocalStatus {
+        self.local.status()
+    }
+
+    pub fn set_client_id(&self, id: &str) -> Result<(), String> {
+        let trimmed = id.trim();
+        let client_id = if trimmed.is_empty() {
+            Value::Null
+        } else {
+            Value::String(trimmed.to_string())
+        };
+        let encoded = serde_json::to_string_pretty(&json!({ "client_id": client_id }))
+            .map_err(|error| error.to_string())?;
+        write_atomic(&config_path(&self.config_dir), &encoded, true)
+    }
+
+    pub fn set_soloist_key(&self, key: &str) -> Result<(), String> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err("Paste your Spotify Soloist key first.".to_string());
+        }
+        write_atomic(&self.config_dir.join("soloist-key"), trimmed, true)?;
+        self.local.restart();
+        Ok(())
+    }
+
+    pub fn load_cache(&self) -> CacheData {
+        fs::read_to_string(&self.cache_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_cache(&self, cache: &CacheData) {
+        if let Ok(encoded) = serde_json::to_string(cache) {
+            let _ = write_atomic(&self.cache_path, &encoded, true);
+        }
+    }
+
+    pub fn login(&self) -> Result<(), String> {
+        let Some(client_id) = effective_client_id(&self.config_dir) else {
+            return Err("Enter your Spotify Client ID first.".to_string());
+        };
+        let verifier = random_string(96);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let csrf = random_string(32);
+        let listener = TcpListener::bind("127.0.0.1:8989").map_err(|error| {
+            format!("Could not open sign-in port 8989: {error}. Close any other sign-in in progress and try again.")
+        })?;
+        let mut auth_url = Url::parse("https://accounts.spotify.com/authorize").unwrap();
+        auth_url
+            .query_pairs_mut()
+            .append_pair("client_id", &client_id)
+            .append_pair("response_type", "code")
+            .append_pair("redirect_uri", REDIRECT_URI)
+            .append_pair("scope", SCOPES)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("code_challenge", &challenge)
+            .append_pair("state", &csrf);
+        if let Err(error) = open::that(auth_url.as_str()) {
+            return Err(format!(
+                "Could not open your browser: {error}. Open this URL manually: {}",
+                auth_url.as_str()
+            ));
+        }
+        let code = wait_for_code(listener, &csrf)?;
+        let response = self
+            .http
+            .post("https://accounts.spotify.com/api/token")
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("redirect_uri", REDIRECT_URI),
+                ("client_id", client_id.as_str()),
+                ("code_verifier", verifier.as_str()),
+            ])
+            .send()
+            .map_err(|error| format!("Could not reach Spotify: {error}"))?;
+        let status = response.status();
+        let text = response.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "Spotify rejected the sign-in ({}): {}",
+                status.as_u16(),
+                spotify_error_message(&text)
+            ));
+        }
+        let token = parse_token_response(&text, None)?;
+        persist_token(&self.config_dir, &token)?;
+        if let Ok(mut guard) = self.token.lock() {
+            *guard = Some(token);
+        }
+        self.local.start();
+        Ok(())
+    }
+
+    pub fn logout(&self) -> Result<(), String> {
+        if let Ok(mut guard) = self.token.lock() {
+            *guard = None;
+        }
+        self.local.sign_out();
+        let _ = fs::remove_file(token_path(&self.config_dir));
+        let mut cache = self.load_cache();
+        cache.profile = None;
+        cache.playlists.clear();
+        cache.recently_played.clear();
+        cache.playback = None;
+        self.save_cache(&cache);
+        if let Ok(mut details) = self.details.lock() {
+            details.clear();
+        }
+        let _ = fs::remove_dir_all(&self.detail_dir);
+        let _ = fs::create_dir_all(&self.detail_dir);
+        Ok(())
+    }
+
+    fn refresh_token(&self, current: &Token) -> Result<Token, String> {
+        let Some(refresh) = current.refresh_token.as_deref().filter(|value| !value.is_empty()) else {
+            return Err("Your session expired. Sign in again.".to_string());
+        };
+        let Some(client_id) = effective_client_id(&self.config_dir) else {
+            return Err("Set a Spotify Client ID first.".to_string());
+        };
+        let response = self
+            .http
+            .post("https://accounts.spotify.com/api/token")
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", client_id.as_str()),
+            ])
+            .send()
+            .map_err(|error| format!("Could not refresh sign-in: {error}"))?;
+        let status = response.status();
+        let text = response.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "Session refresh failed ({}): {}",
+                status.as_u16(),
+                spotify_error_message(&text)
+            ));
+        }
+        let token = parse_token_response(&text, Some(current))?;
+        persist_token(&self.config_dir, &token)?;
+        Ok(token)
+    }
+
+    fn access_token(&self, force: bool) -> Result<String, String> {
+        let current = {
+            let guard = self.token.lock().map_err(|_| "Session lock failed.".to_string())?;
+            guard.clone().ok_or_else(|| "Not signed in.".to_string())?
+        };
+        if !force && current.expires_at > now_secs() + 45 {
+            return Ok(current.access_token);
+        }
+        let refreshed = self.refresh_token(&current)?;
+        let access = refreshed.access_token.clone();
+        let mut guard = self.token.lock().map_err(|_| "Session lock failed.".to_string())?;
+        *guard = Some(refreshed);
+        Ok(access)
+    }
+
+    pub fn api(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let path = path.trim();
+        if !path.starts_with('/') {
+            return Err("API path must start with /.".to_string());
+        }
+        let method = reqwest::Method::from_bytes(method.trim().to_uppercase().as_bytes())
+            .map_err(|_| "Invalid HTTP method.".to_string())?;
+        let url = format!("https://api.spotify.com/v1{path}");
+        let token = self.access_token(false)?;
+        let response = self.send_request(&method, &url, body, &token)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let token = self.access_token(true)?;
+            let retry = self.send_request(&method, &url, body, &token)?;
+            return interpret_response(retry);
+        }
+        interpret_response(response)
+    }
+
+    fn send_request(
+        &self,
+        method: &reqwest::Method,
+        url: &str,
+        body: Option<&Value>,
+        access: &str,
+    ) -> Result<reqwest::blocking::Response, String> {
+        let mut request = self.http.request(method.clone(), url).bearer_auth(access);
+        match body {
+            Some(body) => {
+                request = request.json(body);
+            }
+            None if method != reqwest::Method::GET && method != reqwest::Method::HEAD => {
+                // Spotify rejects bodyless POST/PUT requests without Content-Length (411).
+                request = request.header(reqwest::header::CONTENT_LENGTH, "0");
+            }
+            None => {}
+        }
+        request.send().map_err(|error| format!("Network error: {error}"))
+    }
+
+    pub fn profile(&self) -> Result<Profile, String> {
+        self.api("GET", "/me", None).map(|value| parse_profile(&value))
+    }
+
+    pub fn playlists(&self) -> Result<Vec<Playlist>, String> {
+        let value = self.api(
+            "GET",
+            "/me/playlists?limit=50&fields=items(id,name,uri,description,owner(display_name),images,items(total))",
+            None,
+        )?;
+        Ok(value
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(parse_playlist).collect())
+            .unwrap_or_default())
+    }
+
+    pub fn recently_played(&self) -> Result<Vec<Track>, String> {
+        let value = self.api("GET", "/me/player/recently-played?limit=12", None)?;
+        Ok(value
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|entry| entry.get("track").and_then(parse_track))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    pub fn playback(&self) -> Result<Option<Playback>, String> {
+        Ok(parse_playback(&self.api("GET", "/me/player", None)?))
+    }
+
+    pub fn devices(&self) -> Result<Vec<Device>, String> {
+        let value = self.api("GET", "/me/player/devices", None)?;
+        Ok(value
+            .get("devices")
+            .and_then(Value::as_array)
+            .map(|devices| devices.iter().filter_map(parse_device).collect())
+            .unwrap_or_default())
+    }
+
+    pub fn fetch_home(&self) -> Result<HomeData, String> {
+        let profile = self.profile()?;
+        let playlists = self.playlists().unwrap_or_default();
+        let recently_played = self.recently_played().unwrap_or_default();
+        let playback = self.playback().ok().flatten();
+        Ok(HomeData {
+            profile: Some(profile),
+            playlists,
+            recently_played,
+            playback,
+        })
+    }
+
+    pub fn search(&self, query: &str) -> Result<SearchResults, String> {
+        let encoded = encode_component(query.trim());
+        let value = self.api(
+            "GET",
+            &format!("/search?q={encoded}&type=track,playlist,album,artist&limit=6"),
+            None,
+        )?;
+        Ok(parse_search(&value))
+    }
+
+    pub fn detail(&self, kind: &str, id: Option<&str>) -> Result<DetailData, String> {
+        let key = format!("{kind}:{}", id.unwrap_or(""));
+        if let Ok(details) = self.details.lock() {
+            if let Some(detail) = details.get(&key) {
+                return Ok(detail.clone());
+            }
+        }
+        let disk_path = self.detail_dir.join(format!("{}.json", key.replace(['/', '\\', ':'], "_")));
+        if let Ok(text) = fs::read_to_string(&disk_path) {
+            if let Ok(detail) = serde_json::from_str::<DetailData>(&text) {
+                if let Ok(mut details) = self.details.lock() {
+                    details.insert(key.clone(), detail.clone());
+                }
+                return Ok(detail);
+            }
+        }
+        let detail = self.fetch_detail(kind, id)?;
+        if let Ok(encoded) = serde_json::to_string(&detail) {
+            let _ = write_atomic(&disk_path, &encoded, true);
+        }
+        if let Ok(mut details) = self.details.lock() {
+            details.insert(key, detail.clone());
+        }
+        Ok(detail)
+    }
+
+    fn fetch_detail(&self, kind: &str, id: Option<&str>) -> Result<DetailData, String> {
+        match kind {
+            "liked" => {
+                let value = self.api("GET", "/me/tracks?limit=50", None)?;
+                let tracks: Vec<Track> = value
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(|entry| entry.get("track").and_then(parse_track)).collect())
+                    .unwrap_or_default();
+                let count = tracks.len();
+                Ok(DetailData {
+                    kind: "liked".to_string(),
+                    id: String::new(),
+                    title: "Liked Songs".to_string(),
+                    eyebrow: "Collection".to_string(),
+                    subtitle: format!("{count} songs in your collection"),
+                    image: None,
+                    context_uri: None,
+                    total_tracks: count as u64,
+                    tracks,
+                })
+            }
+            "playlist" => {
+                let Some(id) = id else { return Err("Missing playlist id.".to_string()) };
+                let value = self.api("GET", &format!("/playlists/{}", encode_component(id)), None)?;
+                let playlist = parse_playlist(&value).ok_or_else(|| "Playlist not found.".to_string())?;
+                let tracks: Vec<Track> = value
+                    .pointer("/tracks/items")
+                    .or_else(|| value.pointer("/items/items"))
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|entry| {
+                                entry
+                                    .get("track")
+                                    .or_else(|| entry.get("item"))
+                                    .and_then(parse_track)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let total_tracks = playlist.total_tracks.max(tracks.len() as u64);
+                Ok(DetailData {
+                    kind: "playlist".to_string(),
+                    id: id.to_string(),
+                    title: playlist.name,
+                    eyebrow: "Playlist".to_string(),
+                    subtitle: format!("{} · {} songs", playlist.owner, total_tracks),
+                    image: pick_image(&playlist.images, 1),
+                    context_uri: Some(if playlist.uri.is_empty() {
+                        format!("spotify:playlist:{id}")
+                    } else {
+                        playlist.uri
+                    }),
+                    total_tracks,
+                    tracks,
+                })
+            }
+            "album" => {
+                let Some(id) = id else { return Err("Missing album id.".to_string()) };
+                let value = self.api("GET", &format!("/albums/{}", encode_component(id)), None)?;
+                let album = parse_album(&value);
+                let mut tracks: Vec<Track> = value
+                    .pointer("/tracks/items")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(parse_track).collect())
+                    .unwrap_or_default();
+                for track in &mut tracks {
+                    if track.album.is_none() {
+                        track.album = Some(album.clone());
+                    }
+                }
+                let artists = album
+                    .artists
+                    .iter()
+                    .map(|artist| artist.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let year = album.release_date.get(..4).unwrap_or(&album.release_date).to_string();
+                let total_tracks = tracks.len() as u64;
+                Ok(DetailData {
+                    kind: "album".to_string(),
+                    id: id.to_string(),
+                    title: album.name.clone(),
+                    eyebrow: "Album".to_string(),
+                    subtitle: format!("{artists} · {year} · {total_tracks} songs"),
+                    image: pick_image(&album.images, 1),
+                    context_uri: Some(if album.uri.is_empty() {
+                        format!("spotify:album:{id}")
+                    } else {
+                        album.uri
+                    }),
+                    total_tracks,
+                    tracks,
+                })
+            }
+            "artist" => {
+                let Some(id) = id else { return Err("Missing artist id.".to_string()) };
+                let value = self.api("GET", &format!("/artists/{}", encode_component(id)), None)?;
+                let artist = parse_artist(&value);
+                let top = self
+                    .api("GET", &format!("/artists/{}/top-tracks?market=from_token", encode_component(id)), None)
+                    .unwrap_or(Value::Null);
+                let tracks: Vec<Track> = top
+                    .get("tracks")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(parse_track).collect())
+                    .unwrap_or_default();
+                let mut subtitle = artist.genres.iter().take(4).cloned().collect::<Vec<_>>().join(" · ");
+                if artist.followers > 0 {
+                    if !subtitle.is_empty() {
+                        subtitle.push_str(" · ");
+                    }
+                    subtitle.push_str(&format!("{} followers", artist.followers));
+                }
+                let total_tracks = tracks.len() as u64;
+                Ok(DetailData {
+                    kind: "artist".to_string(),
+                    id: id.to_string(),
+                    title: artist.name.clone(),
+                    eyebrow: "Artist".to_string(),
+                    subtitle,
+                    image: pick_image(&artist.images, 1),
+                    context_uri: Some(format!("spotify:artist:{id}")),
+                    total_tracks,
+                    tracks,
+                })
+            }
+            _ => Err("Unknown detail view.".to_string()),
+        }
+    }
+
+    pub fn play(
+        &self,
+        preferred_device: Option<&str>,
+        active_device: Option<&str>,
+        body: Value,
+    ) -> Result<(), String> {
+        let local = self.local.status();
+        let device_id = if let Some(id) = preferred_device.filter(|id| !id.is_empty()) {
+            Some(id.to_string())
+        } else if local.running {
+            Some(local.device_id)
+        } else {
+            active_device.filter(|id| !id.is_empty()).map(ToOwned::to_owned)
+        };
+        let path = match &device_id {
+            Some(id) => format!("/me/player/play?device_id={}", encode_component(id)),
+            None => "/me/player/play".to_string(),
+        };
+        match self.api("PUT", &path, Some(&body)) {
+            Ok(_) => Ok(()),
+            Err(error) if error.contains("No active device") => {
+                let devices = self.devices().unwrap_or_default();
+                let fallback = devices
+                    .iter()
+                    .find(|device| device.is_active)
+                    .or_else(|| devices.first())
+                    .ok_or(error)?;
+                let path = format!("/me/player/play?device_id={}", encode_component(&fallback.id));
+                self.api("PUT", &path, Some(&body)).map(|_| ())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn pause(&self) -> Result<(), String> {
+        self.api("PUT", "/me/player/pause", None).map(|_| ())
+    }
+
+    pub fn next(&self) -> Result<(), String> {
+        self.api("POST", "/me/player/next", None).map(|_| ())
+    }
+
+    pub fn previous(&self) -> Result<(), String> {
+        self.api("POST", "/me/player/previous", None).map(|_| ())
+    }
+
+    pub fn shuffle(&self, state: bool) -> Result<(), String> {
+        self.api("PUT", &format!("/me/player/shuffle?state={state}"), None).map(|_| ())
+    }
+
+    pub fn repeat(&self, state: &str) -> Result<(), String> {
+        self.api("PUT", &format!("/me/player/repeat?state={}", encode_component(state)), None).map(|_| ())
+    }
+
+    pub fn seek(&self, position_ms: u64) -> Result<(), String> {
+        self.api("PUT", &format!("/me/player/seek?position_ms={position_ms}"), None).map(|_| ())
+    }
+
+    pub fn set_volume(&self, volume: u32) -> Result<(), String> {
+        self.api("PUT", &format!("/me/player/volume?volume_percent={}", volume.min(100)), None).map(|_| ())
+    }
+
+    pub fn transfer(&self, device_id: &str) -> Result<(), String> {
+        self.api(
+            "PUT",
+            "/me/player",
+            Some(&json!({ "device_ids": [device_id], "play": false })),
+        )
+        .map(|_| ())
+    }
+
+    pub fn list_css(&self, kind: &str) -> Result<Vec<CssFile>, String> {
+        css::list(&self.config_dir, kind)
+    }
+
+    pub fn open_css_folder(&self, kind: &str) -> Result<(), String> {
+        css::open_folder(&self.config_dir, kind)
+    }
+}
+
+fn config_root() -> PathBuf {
+    dirs::config_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+        .unwrap_or_else(|| std::env::temp_dir().join("spruce-config"))
+        .join("spruce")
+}
+
+fn token_path(root: &Path) -> PathBuf {
+    root.join("token.json")
+}
+
+fn config_path(root: &Path) -> PathBuf {
+    root.join("config.json")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_token(root: &Path) -> Option<Token> {
+    serde_json::from_str(&fs::read_to_string(token_path(root)).ok()?).ok()
+}
+
+fn persist_token(root: &Path, token: &Token) -> Result<(), String> {
+    let encoded = serde_json::to_string_pretty(token).map_err(|error| error.to_string())?;
+    write_atomic(&token_path(root), &encoded, true)
+}
+
+fn spotifast_client_id() -> Option<String> {
+    let path = dirs::config_dir()?.join("spotifast").join("settings.json");
+    let value: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    value
+        .get("web_client_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn effective_client_id(root: &Path) -> Option<String> {
+    let configured = fs::read_to_string(config_path(root))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("client_id")?.as_str().map(ToOwned::to_owned));
+    configured
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .or_else(spotifast_client_id)
+}
+
+fn spotify_error_message(text: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        let message = value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("error").and_then(Value::as_str))
+            .or_else(|| value.get("error_description").and_then(Value::as_str));
+        if let Some(message) = message {
+            return message.to_string();
+        }
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        "Unknown error".to_string()
+    } else if trimmed.chars().count() > 300 {
+        format!("{}…", trimmed.chars().take(300).collect::<String>())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_token_response(text: &str, previous: Option<&Token>) -> Result<Token, String> {
+    let parsed: TokenResponse = serde_json::from_str(text).map_err(|error| format!("Bad token response: {error}"))?;
+    Ok(Token {
+        access_token: parsed.access_token,
+        refresh_token: parsed
+            .refresh_token
+            .or_else(|| previous.and_then(|token| token.refresh_token.clone())),
+        expires_at: now_secs().saturating_add(parsed.expires_in),
+    })
+}
+
+fn interpret_response(response: reqwest::blocking::Response) -> Result<Value, String> {
+    let status = response.status();
+    let text = response.text().unwrap_or_default();
+    if status.is_success() {
+        if status == reqwest::StatusCode::NO_CONTENT || text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        return Ok(serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text)));
+    }
+    Err(format!(
+        "Spotify API error ({}): {}",
+        status.as_u16(),
+        spotify_error_message(&text)
+    ))
+}
+
+fn random_string(len: usize) -> String {
+    rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(len)
+        .map(char::from)
+        .collect()
+}
+
+fn encode_component(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+fn respond(stream: &mut TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn callback_page(title: &str, message: &str) -> String {
+    let title = escape_html(title);
+    let message = escape_html(message);
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#141414;color:#eeeeee;font-family:ui-monospace,monospace}}main{{max-width:34rem;padding:2.25rem;border:1px solid #303030;border-radius:12px;text-align:center}}h1{{color:#1db954;margin-top:0;font-size:1.4rem}}p{{color:#bebebe;line-height:1.5;margin-bottom:0}}</style></head><body><main><h1>{title}</h1><p>{message}</p></main></body></html>"
+    )
+}
+
+fn reject_callback(stream: &mut TcpStream, status: &str, title: &str, message: &str, error: String) -> Result<String, String> {
+    respond(stream, status, &callback_page(title, message));
+    Err(error)
+}
+
+fn wait_for_code(listener: TcpListener, expected_state: &str) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    listener.set_nonblocking(true).map_err(|error| error.to_string())?;
+    loop {
+        if Instant::now() >= deadline {
+            return Err("Sign-in timed out. Please try again.".to_string());
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut buffer = [0u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                if !path.starts_with("/login") {
+                    respond(&mut stream, "404 Not Found", "<html><body>Not found</body></html>");
+                    continue;
+                }
+                let query: HashMap<String, String> = Url::parse(&format!("http://127.0.0.1:8989{path}"))
+                    .map(|url| url.query_pairs().into_owned().collect())
+                    .unwrap_or_default();
+                if let Some(error) = query.get("error") {
+                    return reject_callback(
+                        &mut stream,
+                        "200 OK",
+                        "Sign-in cancelled",
+                        "Spotify did not authorize Spruce. You can close this tab and try again.",
+                        format!("Spotify sign-in was denied ({error})."),
+                    );
+                }
+                let Some(code) = query.get("code").cloned() else {
+                    return reject_callback(
+                        &mut stream,
+                        "400 Bad Request",
+                        "Missing code",
+                        "This page did not include a Spotify authorization code. Return to Spruce and try again.",
+                        "The sign-in callback did not include a code.".to_string(),
+                    );
+                };
+                if query.get("state").map(String::as_str) != Some(expected_state) {
+                    return reject_callback(
+                        &mut stream,
+                        "400 Bad Request",
+                        "State mismatch",
+                        "The sign-in response did not match this session. Return to Spruce and try again.",
+                        "Sign-in state did not match. Please try again.".to_string(),
+                    );
+                }
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    &callback_page(
+                        "Signed in",
+                        "Spruce is connected to Spotify. You can close this tab and return to the app.",
+                    ),
+                );
+                return Ok(code);
+            }
+            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(error) => return Err(format!("Sign-in listener failed: {error}")),
+        }
+    }
+}

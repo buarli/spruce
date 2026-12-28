@@ -1,0 +1,6 @@
+/* Remove every rounded corner. Enable this snippet in the Themes panel. */
+*,
+*::before,
+*::after {
+  border-radius: 0 !important;
+}

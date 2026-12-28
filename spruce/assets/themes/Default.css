@@ -1,0 +1,25 @@
+/* Spruce default theme. Edit the variables below or add any CSS you like. */
+:root {
+  --bg: #0b0d10;
+  --bg-elevated: #12151a;
+  --panel: #15191f;
+  --surface: #1d222a;
+  --surface-hover: #262c36;
+  --surface-active: #303744;
+  --outline: #2a313c;
+  --text: #f4f6f8;
+  --secondary: #aab3bf;
+  --dim: #737d8c;
+  --accent: #1ed760;
+  --accent-hover: #3ce87a;
+  --on-accent: #07130b;
+  --danger: #f5717f;
+  --warning: #f2b85c;
+  --radius: 10px;
+  --radius-sm: 6px;
+  --font-ui: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, monospace;
+  --font-weight: 400;
+  --letter-spacing: normal;
+  --shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+}

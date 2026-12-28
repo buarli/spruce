@@ -1,0 +1,21 @@
+/* Tighter spacing for lists and cards. Enable this snippet in the Themes panel. */
+.track-row {
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+
+.card {
+  padding: 12px;
+}
+
+.sidebar {
+  width: 225px;
+}
+
+.view {
+  padding: 20px 26px 32px;
+}
+
+.section {
+  margin-bottom: 22px;
+}

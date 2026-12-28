@@ -1,0 +1,108 @@
+# Spruce
+
+A native desktop Spotify client written in **Rust** with **GPUI** (Zed's
+GPU-accelerated UI framework), with Spicetify-style **CSS theming**: plain CSS
+theme files and toggleable snippets read from disk.
+
+No webview, no JavaScript, no Tauri — one Rust codebase handles networking,
+local caching, CSS parsing and the Soloist local playback process.
+
+## What it does
+
+- Spotify OAuth sign-in with PKCE (uses your own Spotify developer Client ID;
+  Spruce prefills the one saved from previous Spruce/Spotifast sessions).
+- Browse recently played tracks, playlists and Liked Songs.
+- Search songs, playlists, albums and artists.
+- Playlist, album, artist and Liked Songs pages with back/forward navigation.
+- Playback controls through Spotify Connect: play/pause, previous/next, seek,
+  shuffle, repeat, volume/mute, and device transfer. Playback plays on an active
+  Spotify device, including the embedded **Spruce** local device.
+- Animated GPUI interface with a slide-in **Themes & CSS** drawer.
+- Theme system:
+  - `~/.config/spruce/themes/*.css` — full themes.
+  - `~/.config/spruce/snippets/*.css` — small add-ons you can toggle.
+  - Built-in **System24 Spotify** theme (black/grey TUI style + Spotify green,
+    JetBrains Mono) and **Default** theme.
+  - CSS variables are parsed into the UI palette (`--bg`, `--panel`, `--text`,
+    `--accent`, `--radius`, `--compact`, `--mono`, and friends).
+  - Expand, edit or add CSS files, then press **Reload CSS** in the drawer.
+
+## Build and run
+
+Requirements: Rust (via `~/.cargo/bin`) and the standard GPUI Linux build
+dependencies (Vulkan/GL, Wayland or X11, fontconfig, clang). No Node.js or
+WebKitGTK is needed.
+
+```sh
+cd spruce
+cargo build --release
+./target/release/spruce
+```
+
+To install the built binary and a desktop launcher into `~/.local`:
+
+```sh
+./install.sh
+```
+
+The Hyprland keybind and autostart entries launch `spruce` from
+`~/.local/bin/app-launch`.
+
+## Signing in
+
+Spruce uses the redirect URI:
+
+```
+http://127.0.0.1:8989/login
+```
+
+If you already used Spruce or Spotifast on this computer, Spruce automatically
+prefills your saved Client ID. Otherwise create a Spotify app in the developer
+dashboard, add that redirect URI, tick **Web API**, and paste the Client ID on
+the login screen.
+
+The sign-in token is stored in `~/.config/spruce/token.json` with user-only
+permissions (`0600`). Use **Sign out** in Spruce to remove it.
+
+## Local playback
+
+Spruce embeds Spotify's official **Soloist** player as a local Spotify Connect
+device named **Spruce** (`6f1a2b3c-4d5e-4f60-8a7b-9c0d1e2f3a4b`). The player
+binary is downloaded from Spotify's CDN on first use and stored under
+`~/.local/share/spruce/soloist/`.
+
+To enable it, add your personal Soloist key (from
+<https://developer.spotify.com/dashboard/soloist>) in **Themes & CSS → Local
+playback**, or save it to `~/.config/spruce/soloist-key` (`0600`). On first
+launch, Soloist waits for pairing: open the Spotify desktop app, sign in to the
+same account, and choose **Spruce** under **Connect → Devices**. The session is
+saved under `~/.config/spruce/soloist/` and restored automatically on later
+launches.
+
+Once ready, Spruce prefers its local device for playback; device selection,
+play/pause, seek, shuffle/repeat and volume/mute go through the Spotify Web API
+to the embedded Soloist process. Playback on another Connect device still works
+from the device menu.
+
+## Layout
+
+```
+spruce/
+├── Cargo.toml
+├── src/
+│   ├── main.rs           # GPUI application entry point
+│   ├── backend/
+│   │   ├── core.rs       # OAuth PKCE, Spotify Web API, cache, local control
+│   │   ├── models.rs     # API data models and parsers
+│   │   ├── css.rs        # Theme/snippet files under ~/.config/spruce
+│   │   └── local.rs      # Embedded Soloist local playback manager
+│   └── ui/
+│       ├── app.rs        # SpruceApp GPUI view, views, drawer, player
+│       ├── input.rs      # Single-line text input element
+│       └── theme.rs      # CSS variable -> palette parser
+├── assets/
+│   ├── themes/           # Seeded CSS themes
+│   ├── snippets/         # Seeded CSS snippets
+│   └── icons/spruce.png
+└── install.sh
+```

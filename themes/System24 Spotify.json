@@ -1,0 +1,22 @@
+{
+  "base": "dark",
+  "colors": {
+    "window": "#141414",
+    "panel": "#141414",
+    "surface": "#1d1d1d",
+    "surface_hover": "#262626",
+    "surface_active": "#303030",
+    "outline": "#303030",
+    "text": "#eeeeee",
+    "secondary": "#bebebe",
+    "dim": "#808080",
+    "accent": "#1db954",
+    "accent_hover": "#1ed760",
+    "on_accent": "#0a0a0a",
+    "danger": "#e586a5",
+    "warning": "#cbaa4b",
+    "overlay": "#1d1d1d",
+    "shadow": "#00000099",
+    "tint": "#1db95414"
+  }
+}
