@@ -113,8 +113,10 @@ pub struct SpruceApp {
     toast: Option<Toast>,
     toast_seq: u64,
     last_tick: Instant,
+    last_progress_save: Instant,
     last_playback_poll: Instant,
     playback_poll_interval_secs: u64,
+    playback_restored: bool,
     pairing_notice_shown: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -195,7 +197,21 @@ impl SpruceApp {
         let profile = if logged_in { cache.profile.clone() } else { None };
         let playlists = if logged_in { cache.playlists.clone() } else { Vec::new() };
         let recent = if logged_in { cache.recently_played.clone() } else { Vec::new() };
-        let playback = if logged_in { cache.playback.clone() } else { None };
+        let mut playback = if logged_in { cache.playback.clone() } else { None };
+        let mut playback_restored = false;
+        if let Some(pb) = playback.as_mut() {
+            if pb.item.is_some() {
+                // Restore the last played track paused at the saved position.
+                pb.is_playing = false;
+                let duration = pb.item.as_ref().map(|track| track.duration_ms).unwrap_or(0);
+                if duration > 0 {
+                    pb.progress_ms = pb.progress_ms.min(duration);
+                }
+                playback_restored = true;
+            } else {
+                playback = None;
+            }
+        }
         let volume = playback
             .as_ref()
             .and_then(|pb| pb.device.as_ref())
@@ -249,8 +265,10 @@ impl SpruceApp {
             toast: None,
             toast_seq: 0,
             last_tick: Instant::now(),
+            last_progress_save: Instant::now(),
             last_playback_poll: Instant::now() - Duration::from_secs(60),
             playback_poll_interval_secs: PLAYBACK_POLL_SECS,
+            playback_restored,
             pairing_notice_shown: false,
             _subscriptions: vec![subscription, login_subscription, key_subscription],
         };
@@ -334,6 +352,7 @@ impl SpruceApp {
         self.last_tick = now;
         let mut changed = false;
 
+        let mut save_progress = false;
         if self.progress_drag.is_none() {
             if let Some(playback) = self.playback.as_mut() {
                 if playback.is_playing {
@@ -348,8 +367,15 @@ impl SpruceApp {
                         playback.progress_ms += elapsed;
                     }
                     changed = true;
+                    if now.duration_since(self.last_progress_save) >= Duration::from_secs(2) {
+                        save_progress = true;
+                    }
                 }
             }
+        }
+        if save_progress {
+            self.last_progress_save = now;
+            self.save_cache(cx);
         }
 
         let local = self.backend.local_status();
@@ -364,6 +390,10 @@ impl SpruceApp {
             changed = true;
             if self.local.running && !was_running {
                 self.set_toast("Local playback is ready on this computer.", false);
+                if self.playback_restored {
+                    let backend = self.backend.clone();
+                    Self::spawn_bg(cx, move || backend.pause(), |_this, _result, _cx| {});
+                }
             }
             if self.local.pairing && !was_pairing && !self.pairing_notice_shown {
                 self.pairing_notice_shown = true;
@@ -387,6 +417,7 @@ impl SpruceApp {
         }
 
         if self.auth_logged_in
+            && !self.playback_restored
             && !self.playback_polling
             && now.duration_since(self.last_playback_poll)
                 >= Duration::from_secs(self.playback_poll_interval_secs)
@@ -533,6 +564,7 @@ impl SpruceApp {
                 this.playlists.clear();
                 this.recent.clear();
                 this.playback = None;
+                this.playback_restored = false;
                 this.devices.clear();
                 this.search_results = SearchResults::default();
                 this.search_query = String::new();
@@ -582,8 +614,21 @@ impl SpruceApp {
                         }
                         this.playlists = home.playlists;
                         this.recent = home.recently_played;
-                        if home.playback.is_some() {
-                            this.playback = home.playback;
+                        let live_playback = home.playback;
+                        if this.playback_restored {
+                            let local_resumed = live_playback.as_ref().is_some_and(|pb| {
+                                pb.is_playing
+                                    && pb
+                                        .device
+                                        .as_ref()
+                                        .is_some_and(|device| device.id == this.local.device_id)
+                            });
+                            if local_resumed {
+                                let backend = this.backend.clone();
+                                Self::spawn_bg(cx, move || backend.pause(), |_this, _result, _cx| {});
+                            }
+                        } else if let Some(live_playback) = live_playback {
+                            this.playback = Some(live_playback);
                         }
                         if this.volume_drag.is_none() {
                             if let Some(device) = this
@@ -644,7 +689,7 @@ impl SpruceApp {
                     }
                     Ok(None) => {
                         this.playback_poll_interval_secs = PLAYBACK_POLL_SECS;
-                        if this.playback.is_some() {
+                        if this.playback.is_some() && !this.playback_restored {
                             this.playback = None;
                             cx.notify();
                         }
@@ -661,6 +706,9 @@ impl SpruceApp {
     }
 
     fn apply_playback(&mut self, mut playback: Playback, cx: &mut Context<Self>) {
+        if self.playback_restored {
+            return;
+        }
         let previous = self.playback.as_ref();
         let item_changed = playback.item.as_ref().map(|track| track.id.as_str())
             != previous
@@ -721,6 +769,9 @@ impl SpruceApp {
         }
         if item_changed || state_changed || device_changed || volume_changed || progress_jumped {
             cx.notify();
+        }
+        if item_changed || state_changed {
+            self.save_cache(cx);
         }
     }
 
@@ -868,7 +919,9 @@ impl SpruceApp {
         } else if let Some(playback) = self.playback.as_mut() {
             playback.is_playing = true;
         }
+        self.playback_restored = false;
         self.last_playback_poll = Instant::now();
+        self.save_cache(cx);
         cx.notify();
     }
 
@@ -963,12 +1016,14 @@ impl SpruceApp {
             cx.notify();
             return;
         }
+        let restored = self.playback_restored;
         let is_playing = playback.is_playing;
         let backend = self.backend.clone();
         if is_playing {
             if let Some(pb) = self.playback.as_mut() {
                 pb.is_playing = false;
             }
+            self.save_cache(cx);
             cx.notify();
             Self::spawn_bg(
                 cx,
@@ -982,14 +1037,48 @@ impl SpruceApp {
                 },
             );
         } else {
+            let body = if restored {
+                self.playback
+                    .as_ref()
+                    .and_then(|pb| pb.item.as_ref())
+                    .map(|track| {
+                        let position = self
+                            .playback
+                            .as_ref()
+                            .map(|pb| pb.progress_ms)
+                            .unwrap_or(0);
+                        if let Some(album) =
+                            track.album.as_ref().filter(|album| !album.uri.is_empty())
+                        {
+                            if !track.uri.is_empty() {
+                                json!({
+                                    "context_uri": album.uri,
+                                    "offset": { "uri": track.uri },
+                                    "position_ms": position
+                                })
+                            } else {
+                                json!({ "context_uri": album.uri, "position_ms": position })
+                            }
+                        } else if !track.uri.is_empty() {
+                            json!({ "uris": [track.uri], "position_ms": position })
+                        } else {
+                            json!({})
+                        }
+                    })
+                    .unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            self.playback_restored = false;
             if let Some(pb) = self.playback.as_mut() {
                 pb.is_playing = true;
             }
+            self.save_cache(cx);
             cx.notify();
             let (preferred, active) = self.preferred_and_active();
             Self::spawn_bg(
                 cx,
-                move || backend.play(preferred.as_deref(), active.as_deref(), json!({})),
+                move || backend.play(preferred.as_deref(), active.as_deref(), body),
                 |this, result, cx| {
                     if let Err(error) = result {
                         this.set_toast(error, true);
@@ -1005,6 +1094,7 @@ impl SpruceApp {
     where
         F: FnOnce(&Backend) -> Result<(), String> + Send + 'static,
     {
+        self.playback_restored = false;
         let backend = self.backend.clone();
         Self::spawn_bg(
             cx,
@@ -1091,6 +1181,9 @@ impl SpruceApp {
     }
 
     fn send_seek(&mut self, position: u64, cx: &mut Context<Self>) {
+        if self.playback_restored {
+            return;
+        }
         if let Some(in_flight) = self.seek_in_flight {
             self.seek_queued = if in_flight == position { None } else { Some(position) };
             return;
@@ -1183,6 +1276,7 @@ impl SpruceApp {
         if drag.last_requested_position != position {
             self.send_seek(position, cx);
         }
+        self.save_cache(cx);
     }
 
     fn apply_volume_local(&mut self, volume: u32, cx: &mut Context<Self>) {
@@ -4487,6 +4581,13 @@ impl SpruceApp {
             shell = shell.child(drawer);
         }
         shell.into_any_element()
+    }
+}
+
+impl Drop for SpruceApp {
+    fn drop(&mut self) {
+        let snapshot = self.cache_snapshot();
+        self.backend.save_cache(&snapshot);
     }
 }
 

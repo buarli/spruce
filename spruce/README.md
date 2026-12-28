@@ -22,6 +22,9 @@ local caching, CSS parsing and the Soloist local playback process.
 - Real Spotify artwork for playlists, albums, artists, tracks and the current
   player, fetched through GPUI's HTTP client and cached; gradient tiles are used
   as fallback when artwork is missing or unavailable.
+- On launch, the player restores the last played track paused at the saved
+  position; playback progress is persisted while playing and when pausing or
+  seeking, and pressing Play resumes that track from the saved position.
 - Animated GPUI interface with a slide-in **Themes & CSS** drawer.
 - Theme system:
   - `~/.config/spruce/themes/*.css` — full themes.
