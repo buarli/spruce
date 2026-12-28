@@ -98,9 +98,9 @@ impl Palette {
 
     pub fn font(&self) -> &'static str {
         if self.mono {
-            "JetBrains Mono"
+            "GeistMono Nerd Font"
         } else {
-            "DejaVu Sans"
+            "Geist"
         }
     }
 }

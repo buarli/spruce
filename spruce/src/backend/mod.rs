@@ -2,6 +2,7 @@ pub mod core;
 pub mod css;
 pub mod local;
 pub mod models;
+pub mod mpris;
 
 pub use core::Backend;
 pub use css::CssFile;

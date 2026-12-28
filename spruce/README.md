@@ -21,7 +21,21 @@ local caching, CSS parsing and the Soloist local playback process.
   updates.
 - Queue songs with **+ Queue** on any track row; the **Queue** page shows the
   currently playing track and upcoming songs, supports play-now on queued
-  tracks, and refreshes manually or when playback advances.
+  tracks, and refreshes manually or when playback advances. Upcoming songs can
+  be removed (locally hidden and auto-skipped when their turn arrives, because
+  Spotify's Web API has no queue-delete endpoint).
+- Three-dot / right-click track menus with **Play now**, **Add to queue**,
+  **Remove from queue** (queue rows), **Go to artist**, **Go to album**, and
+  **Copy song link**.
+- **MPRIS2 D-Bus player** (`org.mpris.MediaPlayer2.spruce`) so Quickshell's
+  QML/Qt media widgets, the darknight-qs bar/dashboard/lock screen, desktop
+  media keys and other MPRIS clients show the current Spruce track and can
+  play/pause, skip, seek, shuffle and change repeat mode.
+- Clean monochrome SVG icons throughout the GPUI interface, with the Geist
+  typeface for a consistent modern look matching Quickshell.
+- Transparent retry with bounded exponential backoff for transient Spotify
+  `500`/`502`/`503`/`504` and network errors, so brief gateway failures do not
+  surface as error toasts.
 - Real Spotify artwork for playlists, albums, artists, tracks and the current
   player, fetched through GPUI's HTTP client and cached; gradient tiles are used
   as fallback when artwork is missing or unavailable.
@@ -110,10 +124,12 @@ spruce/
 │   │   ├── core.rs       # OAuth PKCE, Spotify Web API, cache, local control
 │   │   ├── models.rs     # API data models and parsers
 │   │   ├── css.rs        # Theme/snippet files under ~/.config/spruce
-│   │   └── local.rs      # Embedded Soloist local playback manager
+│   │   ├── local.rs      # Embedded Soloist local playback manager
+│   │   └── mpris.rs      # MPRIS2 D-Bus player service for Quickshell/Qt
 │   └── ui/
 │       ├── app.rs        # SpruceApp GPUI view, views, drawer, player
 │       ├── http_client.rs # reqwest-backed GPUI HTTP client for artwork
+│       ├── icons.rs      # Monochrome inline-SVG icon set
 │       ├── input.rs      # Single-line text input element
 │       └── theme.rs      # CSS variable -> palette parser
 ├── assets/

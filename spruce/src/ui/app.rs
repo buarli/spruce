@@ -13,9 +13,11 @@ use gpui::{
 use serde_json::{json, Value};
 
 use crate::backend::{
+    mpris::{MprisCommand, MprisService, MprisState},
     pick_image, Backend, CacheData, CssFile, DetailData, Device, Image, LocalStatus, Playback,
     Playlist, Profile, QueueData, SearchResults, Track,
 };
+use crate::ui::icons::{self, Icon};
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::theme::Palette;
 
@@ -41,8 +43,9 @@ const PLAYBACK_POLL_SECS: u64 = 10;
 const RATE_LIMIT_POLL_SECS: u64 = 30;
 const TICK_INTERVAL_MS: u64 = 500;
 const QUEUE_REMOVE_POLL_MS: u64 = 500;
-const TRANSPORT_SYNC_ATTEMPTS: u32 = 8;
-const TRANSPORT_SYNC_INTERVAL: Duration = Duration::from_millis(300);
+const TRANSPORT_SYNC_ATTEMPTS: u32 = 14;
+const TRANSPORT_SYNC_INTERVAL: Duration = Duration::from_millis(160);
+const TRANSPORT_SYNC_DEADLINE: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 struct TrackMenuState {
@@ -94,6 +97,7 @@ fn fraction_from_x(left: Pixels, width: Pixels, x: Pixels) -> f32 {
 
 pub struct SpruceApp {
     backend: Arc<Backend>,
+    mpris: MprisService,
     palette: Palette,
     auth_logged_in: bool,
     auth_busy: bool,
@@ -119,6 +123,11 @@ pub struct SpruceApp {
     history_index: usize,
     home_loading: bool,
     playback_polling: bool,
+    playback_epoch: u64,
+    /// Optimistic play/pause state `(expected_is_playing, settle_until)`.
+    /// Connect devices take a moment to confirm the transition, so poll
+    /// snapshots that still show the old state are ignored briefly.
+    playback_settle: Option<(bool, Instant)>,
     local: LocalStatus,
     themes: Vec<CssFile>,
     snippets: Vec<CssFile>,
@@ -157,6 +166,7 @@ pub struct SpruceApp {
 impl SpruceApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let backend = Backend::new();
+        let mpris = MprisService::start();
         let auth = backend.auth_status();
         let cache = backend.load_cache();
         let themes = backend.list_css("themes").unwrap_or_default();
@@ -253,6 +263,7 @@ impl SpruceApp {
 
         let mut app = Self {
             backend: backend.clone(),
+            mpris,
             palette,
             auth_logged_in: logged_in,
             auth_busy: false,
@@ -278,6 +289,8 @@ impl SpruceApp {
             history_index: 0,
             home_loading: false,
             playback_polling: false,
+            playback_epoch: 0,
+            playback_settle: None,
             local,
             themes,
             snippets,
@@ -337,6 +350,8 @@ impl SpruceApp {
         } else {
             app.start_ticker(cx);
         }
+        app.sync_mpris();
+        app.start_mpris_pump(cx);
         app
     }
 
@@ -405,6 +420,203 @@ impl SpruceApp {
         .detach();
     }
 
+    fn mpris_state(&self) -> MprisState {
+        let mut state = MprisState {
+            volume: (self.volume as f64 / 100.0).clamp(0.0, 1.0),
+            ..Default::default()
+        };
+        let Some(playback) = self.playback.as_ref() else {
+            state.can_go_next = false;
+            state.can_go_previous = false;
+            state.can_play = false;
+            state.can_pause = false;
+            state.can_seek = false;
+            state.can_control = false;
+            return state;
+        };
+        let has_track = playback.item.is_some();
+        state.is_playing = playback.is_playing;
+        state.shuffle = playback.shuffle_state;
+        state.repeat = playback.repeat_state.clone();
+        state.can_go_next = has_track;
+        state.can_go_previous = has_track;
+        state.can_play = has_track;
+        state.can_pause = has_track;
+        state.can_seek = has_track
+            && playback
+                .item
+                .as_ref()
+                .is_some_and(|track| track.duration_ms > 0);
+        state.can_control = true;
+        if let Some(track) = playback.item.as_ref() {
+            state.track_id = track.id.clone();
+            state.track_uri = track.uri.clone();
+            state.title = track.name.clone();
+            state.artists = track
+                .artists
+                .iter()
+                .map(|artist| artist.name.clone())
+                .collect();
+            state.album = track
+                .album
+                .as_ref()
+                .map(|album| album.name.clone())
+                .unwrap_or_default();
+            state.art_url = track
+                .album
+                .as_ref()
+                .and_then(|album| pick_image(&album.images, 1))
+                .unwrap_or_default();
+            state.duration_ms = track.duration_ms;
+            state.position_ms = playback.progress_ms;
+        }
+        state
+    }
+
+    fn sync_mpris(&self) {
+        self.mpris.update(self.mpris_state());
+    }
+
+    fn start_mpris_pump(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| this.process_mpris_commands(cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn process_mpris_commands(&mut self, cx: &mut Context<Self>) {
+        let commands = self.mpris.drain_commands();
+        if commands.is_empty() {
+            return;
+        }
+        for command in commands {
+            match command {
+                MprisCommand::Play => {
+                    if self
+                        .playback
+                        .as_ref()
+                        .is_some_and(|playback| !playback.is_playing && playback.item.is_some())
+                    {
+                        self.toggle_play_pause(cx);
+                    }
+                }
+                MprisCommand::Pause | MprisCommand::Stop => {
+                    if self
+                        .playback
+                        .as_ref()
+                        .is_some_and(|playback| playback.is_playing)
+                    {
+                        self.toggle_play_pause(cx);
+                    }
+                }
+                MprisCommand::PlayPause => {
+                    if self
+                        .playback
+                        .as_ref()
+                        .is_some_and(|playback| playback.item.is_some())
+                    {
+                        self.toggle_play_pause(cx);
+                    }
+                }
+                MprisCommand::Next => self.next_track(cx),
+                MprisCommand::Previous => self.previous_track(cx),
+                MprisCommand::SeekOffset(offset_us) => {
+                    let current = self
+                        .playback
+                        .as_ref()
+                        .map(|playback| playback.progress_ms)
+                        .unwrap_or(0);
+                    let duration = self.playback_duration();
+                    let target = (current as i64 + offset_us / 1000)
+                        .clamp(0, duration.max(0) as i64)
+                        as u64;
+                    self.apply_progress_local(target, cx);
+                    self.mpris.emit_seeked(target);
+                    self.send_seek(target, cx);
+                }
+                MprisCommand::SetPosition(track_id, position_ms) => {
+                    let current_id = self
+                        .playback
+                        .as_ref()
+                        .and_then(|playback| playback.item.as_ref())
+                        .map(|track| track.id.clone())
+                        .unwrap_or_default();
+                    if track_id.is_empty() || current_id == track_id {
+                        let duration = self.playback_duration();
+                        let target = position_ms.min(duration);
+                        self.apply_progress_local(target, cx);
+                        self.mpris.emit_seeked(target);
+                        self.send_seek(target, cx);
+                    }
+                }
+                MprisCommand::SetShuffle(shuffle) => {
+                    let current = self
+                        .playback
+                        .as_ref()
+                        .map(|playback| playback.shuffle_state)
+                        .unwrap_or(false);
+                    if current != shuffle {
+                        if let Some(playback) = self.playback.as_mut() {
+                            playback.shuffle_state = shuffle;
+                        }
+                        self.sync_mpris();
+                        cx.notify();
+                        self.playback_command(cx, move |backend| backend.shuffle(shuffle));
+                    }
+                }
+                MprisCommand::SetRepeat(repeat) => {
+                    let current = self
+                        .playback
+                        .as_ref()
+                        .map(|playback| playback.repeat_state.clone())
+                        .unwrap_or_else(|| "off".to_string());
+                    if current != repeat {
+                        if let Some(playback) = self.playback.as_mut() {
+                            playback.repeat_state = repeat.clone();
+                        }
+                        self.sync_mpris();
+                        cx.notify();
+                        self.playback_command(cx, move |backend| backend.repeat(&repeat));
+                    }
+                }
+                MprisCommand::SetVolume(volume) => {
+                    let volume = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+                    self.set_volume(volume, cx);
+                }
+                MprisCommand::OpenUri(uri) => {
+                    let matches = |track: &&Track| {
+                        track.uri == uri || (!track.id.is_empty() && uri.ends_with(&track.id))
+                    };
+                    let track = self
+                        .recent
+                        .iter()
+                        .find(matches)
+                        .cloned()
+                        .or_else(|| self.queue.queue.iter().find(matches).cloned())
+                        .or_else(|| {
+                            self.detail
+                                .as_ref()
+                                .and_then(|detail| detail.tracks.iter().find(matches).cloned())
+                        });
+                    if let Some(track) = track {
+                        self.play_track(track, None, cx);
+                    }
+                }
+                MprisCommand::Raise | MprisCommand::Quit => {}
+            }
+        }
+    }
+
     fn clear_playback_restored(&mut self) {
         self.playback_restored = false;
         self.restore_guard_cancel.store(true, Ordering::Release);
@@ -446,7 +658,11 @@ impl SpruceApp {
                                 if cancel.load(Ordering::Acquire) {
                                     return;
                                 }
-                                match backend.pause() {
+                                let device_id = playback
+                                    .device
+                                    .as_ref()
+                                    .map(|device| device.id.clone());
+                                match backend.pause(device_id.as_deref()) {
                                     Ok(()) => return,
                                     Err(error) if error.contains("rate limiting") => return,
                                     Err(_) => {}
@@ -510,7 +726,11 @@ impl SpruceApp {
                 self.set_toast("Local playback is ready on this computer.", false);
                 if self.playback_restored {
                     let backend = self.backend.clone();
-                    Self::spawn_bg(cx, move || backend.pause(), |_this, _result, _cx| {});
+                    Self::spawn_bg(
+                        cx,
+                        move || backend.pause(None),
+                        |_this, _result, _cx| {},
+                    );
                 }
             }
             if self.local.pairing && !was_pairing && !self.pairing_notice_shown {
@@ -556,6 +776,7 @@ impl SpruceApp {
             self.request_playback(cx);
         }
 
+        self.sync_mpris();
         if changed {
             cx.notify();
         }
@@ -713,6 +934,7 @@ impl SpruceApp {
                 this.local = this.backend.local_status();
                 this.pairing_notice_shown = false;
                 this.auth_error = None;
+                this.sync_mpris();
                 this.client_id_input.update(cx, |input, cx| input.clear(cx));
                 cx.notify();
             },
@@ -759,7 +981,15 @@ impl SpruceApp {
                             });
                             if local_resumed {
                                 let backend = this.backend.clone();
-                                Self::spawn_bg(cx, move || backend.pause(), |_this, _result, _cx| {});
+                                let device_id = live_playback
+                                    .as_ref()
+                                    .and_then(|pb| pb.device.as_ref())
+                                    .map(|device| device.id.clone());
+                                Self::spawn_bg(
+                                    cx,
+                                    move || backend.pause(device_id.as_deref()),
+                                    |_this, _result, _cx| {},
+                                );
                             }
                         } else if let Some(live_playback) = live_playback {
                             this.playback = Some(live_playback);
@@ -781,6 +1011,7 @@ impl SpruceApp {
                         }
                         this.devices = devices;
                         this.save_cache(cx);
+                        this.refresh_queue(cx);
                     }
                     Err(error) => {
                         this.set_toast(error, true);
@@ -810,12 +1041,18 @@ impl SpruceApp {
         }
         self.playback_polling = true;
         self.last_playback_poll = Instant::now();
+        let epoch = self.playback_epoch;
         let backend = self.backend.clone();
         Self::spawn_bg(
             cx,
             move || backend.playback(),
-            |this, result, cx| {
+            move |this, result, cx| {
                 this.playback_polling = false;
+                if this.playback_epoch != epoch {
+                    // A local play/pause/skip action happened while this poll
+                    // was in flight; its snapshot is stale.
+                    return;
+                }
                 match result {
                     Ok(Some(playback)) => {
                         this.playback_poll_interval_secs = PLAYBACK_POLL_SECS;
@@ -838,6 +1075,17 @@ impl SpruceApp {
     fn apply_playback(&mut self, mut playback: Playback, cx: &mut Context<Self>) {
         if self.playback_restored {
             return;
+        }
+        if let Some((expected, until)) = self.playback_settle {
+            if Instant::now() >= until {
+                self.playback_settle = None;
+            } else if playback.is_playing != expected {
+                // Connect devices take a moment to confirm a play/pause
+                // transition. Ignore the stale snapshot until they do.
+                return;
+            } else {
+                self.playback_settle = None;
+            }
         }
         if let Some(sync) = self.transport_sync.clone() {
             let current_item = playback
@@ -958,9 +1206,12 @@ impl SpruceApp {
         if skip_removed {
             self.skip_removed_track(cx);
         }
-        if item_changed && self.view == View::Queue {
-            self.refresh_queue(cx);
+        if item_changed {
+            // Keep the upcoming queue warm so the next skip can update the
+            // playing row immediately instead of waiting for a poll.
+            self.refresh_queue_soon(Duration::from_millis(350), cx);
         }
+        self.sync_mpris();
     }
 
     fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
@@ -1119,8 +1370,10 @@ impl SpruceApp {
             playback.is_playing = true;
         }
         self.clear_playback_restored();
+        self.playback_settle = Some((true, Instant::now() + Duration::from_millis(1500)));
         self.last_playback_poll = Instant::now();
         self.save_cache(cx);
+        self.sync_mpris();
         cx.notify();
     }
 
@@ -1130,18 +1383,26 @@ impl SpruceApp {
         let previous_playback = self.playback.clone();
         self.removed_queue.clear();
         self.cancel_transport_sync();
+        self.playback_epoch = self.playback_epoch.wrapping_add(1);
+        let action_epoch = self.playback_epoch;
         self.track_menu = None;
         self.optimistic_play(optimistic_track, cx);
         Self::spawn_bg(
             cx,
             move || backend.play(preferred.as_deref(), active.as_deref(), body),
             move |this, result, cx| {
+                if this.playback_epoch != action_epoch {
+                    return;
+                }
                 let succeeded = result.is_ok();
                 if let Err(error) = result {
                     this.set_toast(error, true);
                     this.playback = previous_playback;
+                    this.playback_epoch = this.playback_epoch.wrapping_add(1);
+                    this.playback_settle = None;
                     this.save_cache(cx);
                 }
+                this.sync_mpris();
                 this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                 this.request_playback(cx);
                 if succeeded {
@@ -1330,19 +1591,30 @@ impl SpruceApp {
             .as_ref()
             .map(|playback| playback.progress_ms)
             .unwrap_or(0);
+        self.cancel_transport_sync();
+        self.playback_epoch = self.playback_epoch.wrapping_add(1);
+        let action_epoch = self.playback_epoch;
+        self.sync_mpris();
+        self.start_transport_sync(previous_item, previous_progress, cx);
         let backend = self.backend.clone();
         Self::spawn_bg(
             cx,
             move || backend.next(),
             move |this, result, cx| {
+                if this.playback_epoch != action_epoch {
+                    return;
+                }
                 match result {
                     Ok(()) => {
-                        this.start_transport_sync(previous_item, previous_progress, cx);
+                        this.last_playback_poll = Instant::now() - Duration::from_secs(60);
+                        this.request_playback(cx);
                     }
                     Err(error) => {
                         if !error.contains("Restriction violated") {
                             this.set_toast(error, true);
                         }
+                        this.cancel_transport_sync();
+                        this.playback_epoch = this.playback_epoch.wrapping_add(1);
                         this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                         this.request_playback(cx);
                     }
@@ -1353,10 +1625,8 @@ impl SpruceApp {
     }
 
     fn cancel_transport_sync(&mut self) {
-        if self.transport_sync.is_some() {
-            self.transport_sync = None;
-            self.transport_sync_seq = self.transport_sync_seq.wrapping_add(1);
-        }
+        self.transport_sync = None;
+        self.transport_sync_seq = self.transport_sync_seq.wrapping_add(1);
     }
 
     fn start_transport_sync(
@@ -1370,8 +1640,14 @@ impl SpruceApp {
         self.transport_sync = Some(TransportSync {
             previous_item,
             previous_progress,
-            deadline: Instant::now() + Duration::from_secs(4),
+            deadline: Instant::now() + TRANSPORT_SYNC_DEADLINE,
         });
+        // The device may already have applied the skip when the HTTP call
+        // returns, so try a poll right away instead of waiting for the timer.
+        if !self.playback_polling {
+            self.last_playback_poll = Instant::now() - Duration::from_secs(60);
+            self.request_playback(cx);
+        }
         cx.spawn(async move |this, cx| {
             for _ in 0..TRANSPORT_SYNC_ATTEMPTS {
                 cx.background_executor()
@@ -1406,6 +1682,17 @@ impl SpruceApp {
                     this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                     this.request_playback(cx);
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_queue_soon(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.queue_loading = false;
+                this.refresh_queue(cx);
             });
         })
         .detach();
@@ -1450,22 +1737,44 @@ impl SpruceApp {
         }
         let restored = self.playback_restored;
         let is_playing = playback.is_playing;
+        let device_id = playback
+            .device
+            .as_ref()
+            .map(|device| device.id.clone());
         let backend = self.backend.clone();
         if is_playing {
             self.cancel_transport_sync();
+            self.playback_epoch = self.playback_epoch.wrapping_add(1);
+            let action_epoch = self.playback_epoch;
+            self.playback_settle = Some((false, Instant::now() + Duration::from_millis(1500)));
             if let Some(pb) = self.playback.as_mut() {
                 pb.is_playing = false;
             }
             self.save_cache(cx);
+            self.sync_mpris();
             cx.notify();
             Self::spawn_bg(
                 cx,
-                move || backend.pause(),
-                |this, result, cx| {
+                move || backend.pause(device_id.as_deref()),
+                move |this, result, cx| {
+                    if this.playback_epoch != action_epoch {
+                        return;
+                    }
+                    let succeeded = result.is_ok();
                     if let Err(error) = result {
                         this.set_toast(error, true);
+                        this.playback_settle = None;
+                        if let Some(playback) = this.playback.as_mut() {
+                            playback.is_playing = true;
+                        }
+                        this.save_cache(cx);
                     }
+                    this.sync_mpris();
                     this.last_playback_poll = Instant::now() - Duration::from_secs(60);
+                    this.request_playback(cx);
+                    if succeeded {
+                        this.start_fast_playback_polls(cx);
+                    }
                     cx.notify();
                 },
             );
@@ -1504,10 +1813,14 @@ impl SpruceApp {
             };
             self.clear_playback_restored();
             self.cancel_transport_sync();
+            self.playback_epoch = self.playback_epoch.wrapping_add(1);
+            let action_epoch = self.playback_epoch;
+            self.playback_settle = Some((true, Instant::now() + Duration::from_millis(1500)));
             if let Some(pb) = self.playback.as_mut() {
                 pb.is_playing = true;
             }
             self.save_cache(cx);
+            self.sync_mpris();
             cx.notify();
             let (preferred, active) = self.preferred_and_active();
             let volume = self.volume;
@@ -1520,15 +1833,20 @@ impl SpruceApp {
                     }
                     result
                 },
-                |this, result, cx| {
+                move |this, result, cx| {
+                    if this.playback_epoch != action_epoch {
+                        return;
+                    }
                     let succeeded = result.is_ok();
                     if let Err(error) = result {
                         this.set_toast(error, true);
+                        this.playback_settle = None;
                         if let Some(playback) = this.playback.as_mut() {
                             playback.is_playing = false;
                         }
                         this.save_cache(cx);
                     }
+                    this.sync_mpris();
                     this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                     this.request_playback(cx);
                     if succeeded {
@@ -1582,22 +1900,34 @@ impl SpruceApp {
         }
         self.clear_playback_restored();
         self.cancel_transport_sync();
+        self.playback_epoch = self.playback_epoch.wrapping_add(1);
+        let action_epoch = self.playback_epoch;
         self.track_menu = None;
+        self.sync_mpris();
+        self.start_transport_sync(previous_item, previous_progress, cx);
         let backend = self.backend.clone();
         Self::spawn_bg(
             cx,
             move || backend.next(),
             move |this, result, cx| {
+                if this.playback_epoch != action_epoch {
+                    return;
+                }
                 match result {
                     Ok(()) => {
-                        this.start_transport_sync(previous_item, previous_progress, cx);
+                        this.last_playback_poll = Instant::now() - Duration::from_secs(60);
+                        this.request_playback(cx);
+                        this.refresh_queue_soon(Duration::from_millis(450), cx);
                     }
                     Err(error) => {
                         if !error.contains("Restriction violated") {
                             this.set_toast(error, true);
                         }
+                        this.cancel_transport_sync();
+                        this.playback_epoch = this.playback_epoch.wrapping_add(1);
                         this.playback = previous_playback;
                         this.save_cache(cx);
+                        this.sync_mpris();
                         this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                         this.request_playback(cx);
                         this.refresh_queue(cx);
@@ -1611,6 +1941,7 @@ impl SpruceApp {
     }
 
     fn previous_track(&mut self, cx: &mut Context<Self>) {
+        let previous_playback = self.playback.clone();
         let previous_item = self
             .playback
             .as_ref()
@@ -1623,18 +1954,38 @@ impl SpruceApp {
             .unwrap_or(0);
         self.clear_playback_restored();
         self.cancel_transport_sync();
+        self.playback_epoch = self.playback_epoch.wrapping_add(1);
+        let action_epoch = self.playback_epoch;
         self.track_menu = None;
+        // Spotify restarts the current track when previous is pressed after a
+        // few seconds; mirror that instantly instead of waiting for a poll.
+        if previous_progress >= 3000 {
+            if let Some(playback) = self.playback.as_mut() {
+                playback.progress_ms = 0;
+            }
+        }
+        self.sync_mpris();
+        self.start_transport_sync(previous_item, previous_progress, cx);
         let backend = self.backend.clone();
         Self::spawn_bg(
             cx,
             move || backend.previous(),
             move |this, result, cx| {
+                if this.playback_epoch != action_epoch {
+                    return;
+                }
                 match result {
                     Ok(()) => {
-                        this.start_transport_sync(previous_item, previous_progress, cx);
+                        this.last_playback_poll = Instant::now() - Duration::from_secs(60);
+                        this.request_playback(cx);
                     }
                     Err(error) => {
                         this.set_toast(error, true);
+                        this.cancel_transport_sync();
+                        this.playback_epoch = this.playback_epoch.wrapping_add(1);
+                        this.playback = previous_playback;
+                        this.save_cache(cx);
+                        this.sync_mpris();
                         this.last_playback_poll = Instant::now() - Duration::from_secs(60);
                         this.request_playback(cx);
                     }
@@ -1655,6 +2006,7 @@ impl SpruceApp {
         if let Some(pb) = self.playback.as_mut() {
             pb.shuffle_state = next;
         }
+        self.sync_mpris();
         cx.notify();
         self.playback_command(cx, move |backend| backend.shuffle(next));
     }
@@ -1674,6 +2026,7 @@ impl SpruceApp {
         if let Some(pb) = self.playback.as_mut() {
             pb.repeat_state = next.clone();
         }
+        self.sync_mpris();
         cx.notify();
         self.playback_command(cx, move |backend| backend.repeat(&next));
     }
@@ -1704,6 +2057,7 @@ impl SpruceApp {
         if let Some(pb) = self.playback.as_mut() {
             pb.progress_ms = position;
         }
+        self.sync_mpris();
         cx.notify();
     }
 
@@ -1711,6 +2065,7 @@ impl SpruceApp {
         if self.playback_restored {
             return;
         }
+        self.mpris.emit_seeked(position);
         if let Some(in_flight) = self.seek_in_flight {
             self.seek_queued = if in_flight == position { None } else { Some(position) };
             return;
@@ -1820,6 +2175,7 @@ impl SpruceApp {
                 device.volume_percent = Some(volume);
             }
         }
+        self.sync_mpris();
         cx.notify();
     }
 
@@ -2362,47 +2718,57 @@ impl SpruceApp {
 
         let nav_item = |id: &'static str,
                         label: &'static str,
-                        glyph: &'static str,
+                        icon: Icon,
                         active: bool,
                         this_cx: &mut Context<Self>,
                         action: fn(&mut SpruceApp, &mut Context<SpruceApp>)| {
-            let bg = if active { p.surface } else { p.panel };
+            let bg = if active {
+                p.surface
+            } else {
+                p.panel.opacity(0.0)
+            };
             div()
                 .id(id)
                 .w_full()
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(11.))
                 .px(px(12.))
                 .py(px(9.))
                 .rounded(px(p.radius_sm))
                 .bg(bg)
                 .when(!active, |el| el.hover(|style| style.bg(p.surface_hover)))
                 .cursor_pointer()
-                .text_size(px(13.5))
+                .text_size(px(13.))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
-                    FontWeight::NORMAL
+                    FontWeight::MEDIUM
                 })
                 .text_color(if active { p.text } else { p.secondary })
                 .on_click(this_cx.listener(move |this, _, _, cx| action(this, cx)))
                 .child(
                     div()
-                        .w(px(18.))
-                        .text_color(if active { p.accent } else { p.dim })
-                        .child(glyph),
+                        .size(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::icon(
+                            icon,
+                            16.0,
+                            if active { p.accent } else { p.dim },
+                        )),
                 )
                 .child(label)
         };
 
-        let nav_home = nav_item("nav-home", "Home", "⌂", self.view == View::Home, cx, |this, cx| {
+        let nav_home = nav_item("nav-home", "Home", Icon::Home, self.view == View::Home, cx, |this, cx| {
             this.navigate(View::Home, cx);
         });
         let nav_search = nav_item(
             "nav-search",
             "Search",
-            "⌕",
+            Icon::Search,
             self.view == View::Search,
             cx,
             |this, cx| {
@@ -2412,7 +2778,7 @@ impl SpruceApp {
         let nav_library = nav_item(
             "nav-library",
             "Library",
-            "▤",
+            Icon::Library,
             self.view == View::Library,
             cx,
             |this, cx| {
@@ -2426,7 +2792,7 @@ impl SpruceApp {
         let nav_queue = nav_item(
             "nav-queue",
             "Queue",
-            "≡",
+            Icon::ListMusic,
             self.view == View::Queue,
             cx,
             |this, cx| {
@@ -2436,7 +2802,11 @@ impl SpruceApp {
         let nav_liked = nav_item(
             "nav-liked",
             "Liked Songs",
-            "♥",
+            if liked_active {
+                Icon::HeartFilled
+            } else {
+                Icon::Heart
+            },
             liked_active,
             cx,
             |this, cx| {
@@ -2707,8 +3077,11 @@ impl SpruceApp {
                     .cursor_pointer()
                     .when(can_back, |el| el.hover(|style| style.bg(p.surface_hover)))
                     .opacity(if can_back { 1.0 } else { 0.35 })
-                    .text_size(px(16.))
-                    .child("←")
+                    .child(icons::icon(
+                        Icon::ChevronLeft,
+                        17.0,
+                        if can_back { p.secondary } else { p.dim },
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
             )
             .child(
@@ -2725,8 +3098,11 @@ impl SpruceApp {
                     .cursor_pointer()
                     .when(can_forward, |el| el.hover(|style| style.bg(p.surface_hover)))
                     .opacity(if can_forward { 1.0 } else { 0.35 })
-                    .text_size(px(16.))
-                    .child("→")
+                    .child(icons::icon(
+                        Icon::ChevronRight,
+                        17.0,
+                        if can_forward { p.secondary } else { p.dim },
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| this.go_forward(cx))),
             )
             .child(
@@ -2738,10 +3114,11 @@ impl SpruceApp {
                     .gap(px(8.))
                     .child(
                         div()
-                            .w(px(18.))
-                            .text_color(p.dim)
-                            .text_size(px(15.))
-                            .child("⌕"),
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icons::icon(Icon::Search, 15.0, p.dim)),
                     )
                     .child(
                         div()
@@ -2757,7 +3134,7 @@ impl SpruceApp {
                     .px(px(12.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(7.))
                     .rounded(px(p.radius_sm))
                     .bg(p.panel)
                     .border_1()
@@ -2766,23 +3143,11 @@ impl SpruceApp {
                     .cursor_pointer()
                     .text_size(px(12.))
                     .text_color(p.secondary)
-                    .when(refreshing, |el| {
-                        el.child(
-                            div()
-                                .size(px(8.))
-                                .rounded_full()
-                                .bg(p.accent)
-                                .with_animation(
-                                    "refresh-pulse",
-                                    Animation::new(Duration::from_millis(700))
-                                        .repeat()
-                                        .with_max_fps(30.0)
-                                        .with_easing(ease_in_out),
-                                    |el, delta| el.opacity(0.3 + 0.7 * delta),
-                                ),
-                        )
-                    })
-                    .when(!refreshing, |el| el.child("↻"))
+                    .child(icons::icon(
+                        Icon::Refresh,
+                        14.0,
+                        if refreshing { p.accent } else { p.secondary },
+                    ))
                     .child("Refresh")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_home(cx))),
             )
@@ -2793,7 +3158,7 @@ impl SpruceApp {
                     .px(px(12.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(7.))
                     .rounded(px(p.radius_sm))
                     .bg(p.panel)
                     .border_1()
@@ -2802,6 +3167,7 @@ impl SpruceApp {
                     .cursor_pointer()
                     .text_size(px(12.))
                     .text_color(p.secondary)
+                    .child(icons::icon(Icon::Disc, 14.0, p.secondary))
                     .child("Themes & CSS")
                     .on_click(cx.listener(|this, _, _, cx| this.open_drawer(cx))),
             )
@@ -2959,12 +3325,17 @@ impl SpruceApp {
                 el.child(
                     div()
                         .w(px(22.))
-                        .text_size(px(11.5))
-                        .text_color(if current { p.accent } else { p.dim })
-                        .child(if is_playing {
-                            "▮▮".to_string()
-                        } else {
-                            format!("{}", index + 1)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(is_playing, |el| el.child(equalizer(p)))
+                        .when(!is_playing, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(if current { p.accent } else { p.dim })
+                                    .child(format!("{}", index + 1)),
+                            )
                         }),
                 )
             })
@@ -2993,7 +3364,7 @@ impl SpruceApp {
             )
             .child(
                 div()
-                    .w(px(190.))
+                    .w(px(160.))
                     .flex_none()
                     .text_size(px(11.5))
                     .text_color(p.dim)
@@ -3034,10 +3405,14 @@ impl SpruceApp {
                     .border_color(p.outline)
                     .hover(|style| style.bg(p.surface_hover).border_color(p.accent.opacity(0.6)))
                     .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
                     .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.secondary)
-                    .child("+ Queue")
+                    .child(icons::icon(Icon::Plus, 11.0, p.secondary))
+                    .child("Queue")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.queue_track(queued_track.clone(), cx);
@@ -3202,8 +3577,8 @@ impl SpruceApp {
                     )
                     .child(
                         div()
-                            .text_size(px(28.))
-                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(27.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("Good evening, {name}")),
                     )
                     .child(
@@ -3233,7 +3608,9 @@ impl SpruceApp {
                             .text_color(p.on_accent)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(13.))
-                            .child("▶  Play recently played")
+                            .gap(px(8.))
+                            .child(icons::icon(Icon::Play, 13.0, p.on_accent))
+                            .child("Play recently played")
                             .on_click(cx.listener(|this, _, _, cx| this.play_recent(cx))),
                     )
                     .child(
@@ -3309,9 +3686,7 @@ impl SpruceApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(26.))
-                        .text_color(p.accent)
-                        .child("⌕"),
+                        .child(icons::icon(Icon::Search, 24.0, p.accent)),
                 )
                 .child(
                     div()
@@ -3584,7 +3959,7 @@ impl SpruceApp {
             )
             .child(
                 div()
-                    .w(px(190.))
+                    .w(px(150.))
                     .flex_none()
                     .text_size(px(11.5))
                     .text_color(p.dim)
@@ -3630,9 +4005,8 @@ impl SpruceApp {
                         .rounded(px(p.radius_sm))
                         .hover(|style| style.bg(p.surface_hover))
                         .cursor_pointer()
-                        .text_size(px(15.))
                         .text_color(p.danger)
-                        .child("×")
+                        .child(icons::icon(Icon::Close, 14.0, p.danger))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.remove_from_queue(
@@ -3698,7 +4072,7 @@ impl SpruceApp {
                     .child(
                         div()
                             .text_size(px(26.))
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child("Up next"),
                     ),
             )
@@ -3718,7 +4092,13 @@ impl SpruceApp {
                     .cursor_pointer()
                     .text_size(px(12.))
                     .text_color(p.secondary)
-                    .child(if loading { "Refreshing…" } else { "↻ Refresh" })
+                    .gap(px(7.))
+                    .child(icons::icon(
+                        Icon::Refresh,
+                        14.0,
+                        if loading { p.accent } else { p.secondary },
+                    ))
+                    .child(if loading { "Refreshing…" } else { "Refresh" })
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_queue(cx))),
             );
         let empty = |message: &str| {
@@ -3793,9 +4173,7 @@ impl SpruceApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(p.on_accent)
-                    .text_size(px(30.))
-                    .child("♥"),
+                    .child(icons::icon(Icon::HeartFilled, 28.0, p.on_accent)),
             )
             .child(
                 div()
@@ -3818,10 +4196,14 @@ impl SpruceApp {
             .child(div().flex_1())
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
                     .text_size(px(12.))
                     .text_color(p.accent)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Open →"),
+                    .child("Open")
+                    .child(icons::icon(Icon::ArrowRight, 13.0, p.accent)),
             );
 
         let body = if self.playlists.is_empty() {
@@ -3932,8 +4314,8 @@ impl SpruceApp {
                     )
                     .child(
                         div()
-                            .text_size(px(34.))
-                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(32.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_ellipsis()
                             .child(detail.title.clone()),
                     )
@@ -3964,7 +4346,9 @@ impl SpruceApp {
                                     .text_color(p.on_accent)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(13.))
-                                    .child("▶  Play")
+                                    .gap(px(8.))
+                                    .child(icons::icon(Icon::Play, 13.0, p.on_accent))
+                                    .child("Play")
                                     .on_click(cx.listener(|this, _, _, cx| this.play_detail(cx))),
                             )
                             .child(
@@ -4240,7 +4624,8 @@ impl SpruceApp {
         let entity = cx.entity();
         let dragging = self.volume_drag.is_some();
         div()
-            .w(px(92.))
+            .w(px(80.))
+            .min_w(px(54.))
             .h(px(16.))
             .flex()
             .items_center()
@@ -4364,6 +4749,7 @@ impl SpruceApp {
         let p = self.palette;
         let track = menu.track.clone();
         let item = |id: String,
+                    icon: Icon,
                     label: String,
                     danger: bool,
                     action: Box<dyn Fn(&mut SpruceApp, &mut Context<SpruceApp>)>|
@@ -4372,6 +4758,9 @@ impl SpruceApp {
             div()
                 .id(id)
                 .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.))
                 .px(px(10.))
                 .py(px(8.))
                 .rounded(px(p.radius_sm))
@@ -4386,6 +4775,11 @@ impl SpruceApp {
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(text_color)
+                .child(icons::icon(
+                    icon,
+                    15.0,
+                    if danger { p.danger } else { p.secondary },
+                ))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.track_menu = None;
@@ -4444,6 +4838,7 @@ impl SpruceApp {
         let play_context = menu.context_uri.clone();
         panel = panel.child(item(
             "menu-play-now".to_string(),
+            Icon::Play,
             "Play now".to_string(),
             false,
             Box::new(move |this, cx| {
@@ -4454,6 +4849,7 @@ impl SpruceApp {
         let queue_track = track.clone();
         panel = panel.child(item(
             "menu-add-queue".to_string(),
+            Icon::Plus,
             "Add to queue".to_string(),
             false,
             Box::new(move |this, cx| {
@@ -4466,6 +4862,7 @@ impl SpruceApp {
             let name = track.name.clone();
             panel = panel.child(item(
                 format!("menu-remove-queue-{index}"),
+                Icon::Close,
                 "Remove from queue".to_string(),
                 true,
                 Box::new(move |this, cx| {
@@ -4491,6 +4888,7 @@ impl SpruceApp {
             let artist_id = artist.id.clone();
             panel = panel.child(item(
                 "menu-go-artist".to_string(),
+                Icon::Music,
                 "Go to artist".to_string(),
                 false,
                 Box::new(move |this, cx| {
@@ -4502,6 +4900,7 @@ impl SpruceApp {
             let album_id = album.id.clone();
             panel = panel.child(item(
                 "menu-go-album".to_string(),
+                Icon::Disc,
                 "Go to album".to_string(),
                 false,
                 Box::new(move |this, cx| {
@@ -4513,6 +4912,7 @@ impl SpruceApp {
             let link = format!("https://open.spotify.com/track/{}", track.id);
             panel = panel.child(item(
                 "menu-copy-link".to_string(),
+                Icon::ExternalLink,
                 "Copy song link".to_string(),
                 false,
                 Box::new(move |this, cx| {
@@ -4572,8 +4972,11 @@ impl SpruceApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(if is_local { p.accent } else { p.secondary })
-                            .child(if is_local { "S" } else { "♫" }),
+                            .child(icons::icon(
+                                if is_local { Icon::Music } else { Icon::Disc },
+                                15.0,
+                                if is_local { p.accent } else { p.secondary },
+                            )),
                     )
                     .child(
                         div()
@@ -4769,7 +5172,7 @@ impl SpruceApp {
         };
 
         let control_button = |id: &'static str,
-                              label: String,
+                              icon: Icon,
                               active: bool,
                               size_px: f32,
                               this_cx: &mut Context<Self>,
@@ -4784,31 +5187,33 @@ impl SpruceApp {
                 .bg(if active { p.surface } else { p.panel.opacity(0.0) })
                 .hover(|style| style.bg(p.surface_hover))
                 .cursor_pointer()
-                .text_color(if active { p.accent } else { p.secondary })
-                .text_size(px(14.))
                 .on_click(this_cx.listener(move |this, _, _, cx| action(this, cx)))
-                .child(label)
+                .child(icons::icon(
+                    icon,
+                    if size_px >= 40.0 { 18.0 } else { 15.0 },
+                    if active { p.accent } else { p.secondary },
+                ))
         };
 
-        let shuffle_btn = control_button("btn-shuffle", "⤨".to_string(), shuffle, 32.0, cx, |this, cx| {
+        let shuffle_btn = control_button("btn-shuffle", Icon::Shuffle, shuffle, 32.0, cx, |this, cx| {
             this.toggle_shuffle(cx);
         });
         let previous_btn =
-            control_button("btn-previous", "⏮".to_string(), false, 32.0, cx, |this, cx| {
+            control_button("btn-previous", Icon::SkipPrevious, false, 32.0, cx, |this, cx| {
                 this.previous_track(cx);
             });
-        let next_btn = control_button("btn-next", "⏭".to_string(), false, 32.0, cx, |this, cx| {
+        let next_btn = control_button("btn-next", Icon::SkipNext, false, 32.0, cx, |this, cx| {
             this.next_track(cx);
         });
         let repeat_active = repeat != "off";
-        let repeat_label = if repeat == "track" {
-            "🔂"
+        let repeat_icon = if repeat == "track" {
+            Icon::RepeatOne
         } else {
-            "🔁"
+            Icon::Repeat
         };
         let repeat_btn = control_button(
             "btn-repeat",
-            repeat_label.to_string(),
+            repeat_icon,
             repeat_active,
             32.0,
             cx,
@@ -4824,10 +5229,12 @@ impl SpruceApp {
             .bg(p.accent)
             .hover(|style| style.bg(p.accent_hover))
             .cursor_pointer()
-            .text_color(p.on_accent)
-            .text_size(px(15.))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_play_pause(cx)))
-            .child(if is_playing { "❚❚" } else { "▶" });
+            .child(icons::icon(
+                if is_playing { Icon::Pause } else { Icon::Play },
+                18.0,
+                p.on_accent,
+            ));
 
         let progress_bar = self.progress_bar(cx);
         let volume_bar = self.volume_bar(cx);
@@ -4894,15 +5301,15 @@ impl SpruceApp {
             .bg(p.panel)
             .border_t_1()
             .border_color(p.outline)
-            .child(div().w(px(230.)).min_w(px(0.)).flex().items_center().child(track_info))
-            .child(div().flex_1().flex().justify_center().child(transport))
+            .child(div().w(px(196.)).min_w(px(0.)).flex().items_center().child(track_info))
+            .child(div().flex_1().min_w(px(0.)).flex().justify_center().child(transport))
             .child(
                 div()
-                    .w(px(300.))
+                    .w(px(286.))
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(
                         div()
                             .id("btn-mute")
@@ -4914,9 +5321,15 @@ impl SpruceApp {
                             .bg(p.surface)
                             .hover(|style| style.bg(p.surface_hover))
                             .cursor_pointer()
-                            .text_size(px(11.))
-                            .text_color(if self.muted { p.danger } else { p.secondary })
-                            .child(if self.muted { "MUTE" } else { "VOL" })
+                            .child(icons::icon(
+                                if self.muted {
+                                    Icon::VolumeMute
+                                } else {
+                                    Icon::VolumeHigh
+                                },
+                                16.0,
+                                if self.muted { p.danger } else { p.secondary },
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
                     )
                     .child(volume_bar)
@@ -4931,8 +5344,8 @@ impl SpruceApp {
                         div()
                             .id("device-button")
                             .h(px(34.))
-                            .max_w(px(130.))
-                            .px(px(10.))
+                            .max_w(px(112.))
+                            .px(px(9.))
                             .flex()
                             .items_center()
                             .gap(px(6.))
@@ -4951,7 +5364,7 @@ impl SpruceApp {
                                 }
                                 cx.notify();
                             }))
-                            .child("▣")
+                            .child(icons::icon(Icon::Disc, 14.0, p.secondary))
                             .child(
                                 div()
                                     .text_ellipsis()
@@ -5079,12 +5492,7 @@ impl SpruceApp {
                                     .child(theme.name.clone()),
                             )
                             .when(active, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(p.accent)
-                                        .child("✓"),
-                                )
+                                el.child(icons::icon(Icon::Check, 14.0, p.accent))
                             }),
                     )
                     .into_any_element()
@@ -5511,8 +5919,7 @@ impl SpruceApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(15.))
-                            .child("×")
+                            .child(icons::icon(Icon::Close, 15.0, p.secondary))
                             .on_click(cx.listener(|this, _, _, cx| this.close_drawer(cx))),
                     ),
             )
@@ -5742,14 +6149,19 @@ fn cover_images(
     cover_image(url.as_deref(), seed, size_px, p)
 }
 
-fn menu_dots(p: Palette) -> Div {
+fn menu_dots(p: Palette) -> gpui::Svg {
+    icons::icon(Icon::MoreHorizontal, 16.0, p.secondary)
+}
+
+fn equalizer(p: Palette) -> Div {
     div()
         .flex()
-        .items_center()
+        .items_end()
         .gap(px(2.))
-        .child(div().size(px(3.)).rounded_full().bg(p.secondary))
-        .child(div().size(px(3.)).rounded_full().bg(p.secondary))
-        .child(div().size(px(3.)).rounded_full().bg(p.secondary))
+        .h(px(12.))
+        .child(div().w(px(2.5)).h(px(7.)).rounded(px(1.)).bg(p.accent))
+        .child(div().w(px(2.5)).h(px(11.)).rounded(px(1.)).bg(p.accent))
+        .child(div().w(px(2.5)).h(px(8.)).rounded(px(1.)).bg(p.accent))
 }
 
 fn track_cover(track: &Track, size_px: f32, p: Palette) -> AnyElement {

@@ -9,7 +9,9 @@ Spruce is a native desktop Spotify client written in **Rust** with **GPUI**
 - `spruce/src/backend/` — OAuth PKCE, Spotify Web API, local cache, CSS
   theme/snippet files, and the embedded Soloist local player.
 - `spruce/src/ui/` — GPUI interface (home, search, library, details, player,
-  animated Themes & CSS drawer).
+  animated Themes & CSS drawer, monochrome SVG icon set).
+- `spruce/src/backend/mpris.rs` — MPRIS2 D-Bus service so Quickshell (QML/Qt)
+  media widgets and desktop media controls show and control Spruce playback.
 - `spruce/assets/themes/System24 Spotify.css` — System24 Spotify ported to the
   CSS theme format.
 

@@ -21,6 +21,8 @@ use super::write_atomic;
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
 pub const RATE_LIMIT_PREFIX: &str = "Spotify is rate limiting requests";
 const SCOPES: &str = "user-read-private user-read-email user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private user-library-read user-read-recently-played streaming";
+const MAX_API_ATTEMPTS: u32 = 4;
+const RETRY_BASE_DELAY_MS: u64 = 200;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AuthStatus {
@@ -47,6 +49,7 @@ pub struct Backend {
     pub http: reqwest::blocking::Client,
     token: Mutex<Option<Token>>,
     refresh_lock: Mutex<()>,
+    transport_lock: Mutex<()>,
     rate_limit_until: Mutex<Option<Instant>>,
     pub local: Arc<LocalPlayer>,
     cache_path: PathBuf,
@@ -78,6 +81,7 @@ impl Backend {
             http,
             token: Mutex::new(token),
             refresh_lock: Mutex::new(()),
+            transport_lock: Mutex::new(()),
             rate_limit_until: Mutex::new(None),
             local,
             detail_dir,
@@ -283,14 +287,37 @@ impl Backend {
         let method = reqwest::Method::from_bytes(method.trim().to_uppercase().as_bytes())
             .map_err(|_| "Invalid HTTP method.".to_string())?;
         let url = format!("https://api.spotify.com/v1{path}");
-        let token = self.access_token(false)?;
-        let response = self.send_request(&method, &url, body, &token)?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            let token = self.access_token(true)?;
-            let retry = self.send_request(&method, &url, body, &token)?;
-            return self.handle_api_response(retry);
+        let mut token = self.access_token(false)?;
+        let mut transient_retries = 0u32;
+        let mut refreshed = false;
+        loop {
+            let response = match self.send_request(&method, &url, body, &token) {
+                Ok(response) => response,
+                Err(error) => {
+                    if is_transient_error(&error) && transient_retries + 1 < MAX_API_ATTEMPTS {
+                        let delay = retry_delay(transient_retries);
+                        transient_retries += 1;
+                        std::thread::sleep(delay);
+                        continue;
+                    }
+                    return Err(format!("Network error: {error}"));
+                }
+            };
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
+                refreshed = true;
+                token = self.access_token(true)?;
+                continue;
+            }
+            if is_transient_status(status) && transient_retries + 1 < MAX_API_ATTEMPTS {
+                let delay = retry_delay(transient_retries);
+                transient_retries += 1;
+                drop(response);
+                std::thread::sleep(delay);
+                continue;
+            }
+            return self.handle_api_response(response);
         }
-        self.handle_api_response(response)
     }
 
     fn handle_api_response(&self, response: reqwest::blocking::Response) -> Result<Value, String> {
@@ -328,7 +355,7 @@ impl Backend {
         url: &str,
         body: Option<&Value>,
         access: &str,
-    ) -> Result<reqwest::blocking::Response, String> {
+    ) -> Result<reqwest::blocking::Response, reqwest::Error> {
         let mut request = self.http.request(method.clone(), url).bearer_auth(access);
         match body {
             Some(body) => {
@@ -340,7 +367,7 @@ impl Backend {
             }
             None => {}
         }
-        request.send().map_err(|error| format!("Network error: {error}"))
+        request.send()
     }
 
     pub fn profile(&self) -> Result<Profile, String> {
@@ -594,12 +621,19 @@ impl Backend {
         }
     }
 
+    fn lock_transport(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.transport_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn play(
         &self,
         preferred_device: Option<&str>,
         active_device: Option<&str>,
         body: Value,
     ) -> Result<(), String> {
+        let _transport = self.lock_transport();
         let local = self.local.status();
         let selected = preferred_device
             .filter(|id| !id.is_empty())
@@ -708,8 +742,13 @@ impl Backend {
         Err(last_error)
     }
 
-    pub fn pause(&self) -> Result<(), String> {
-        match self.api("PUT", "/me/player/pause", None) {
+    pub fn pause(&self, device_id: Option<&str>) -> Result<(), String> {
+        let _transport = self.lock_transport();
+        let path = match device_id.filter(|id| !id.is_empty()) {
+            Some(id) => format!("/me/player/pause?device_id={}", encode_component(id)),
+            None => "/me/player/pause".to_string(),
+        };
+        match self.api("PUT", &path, None) {
             Ok(_) => Ok(()),
             Err(error) if error.contains("Restriction violated") => {
                 match self.playback() {
@@ -722,6 +761,7 @@ impl Backend {
     }
 
     pub fn next(&self) -> Result<(), String> {
+        let _transport = self.lock_transport();
         match self.api("POST", "/me/player/next", None) {
             Ok(_) => Ok(()),
             Err(error) if error.contains("Restriction violated") => {
@@ -737,14 +777,15 @@ impl Backend {
     }
 
     pub fn previous(&self) -> Result<(), String> {
+        let _transport = self.lock_transport();
         match self.api("POST", "/me/player/previous", None) {
             Ok(_) => Ok(()),
             Err(error) if error.contains("Restriction violated") => {
                 // Spotify returns 403 Restriction violated when there is no
                 // previous item; restarting the current track is the expected
                 // player behaviour in that case.
-                match self.seek(0) {
-                    Ok(()) => Ok(()),
+                match self.api("PUT", "/me/player/seek?position_ms=0", None) {
+                    Ok(_) => Ok(()),
                     Err(seek_error) if seek_error.contains("Restriction violated") => Ok(()),
                     Err(seek_error) => Err(seek_error),
                 }
@@ -754,18 +795,22 @@ impl Backend {
     }
 
     pub fn shuffle(&self, state: bool) -> Result<(), String> {
+        let _transport = self.lock_transport();
         self.api("PUT", &format!("/me/player/shuffle?state={state}"), None).map(|_| ())
     }
 
     pub fn repeat(&self, state: &str) -> Result<(), String> {
+        let _transport = self.lock_transport();
         self.api("PUT", &format!("/me/player/repeat?state={}", encode_component(state)), None).map(|_| ())
     }
 
     pub fn seek(&self, position_ms: u64) -> Result<(), String> {
+        let _transport = self.lock_transport();
         self.api("PUT", &format!("/me/player/seek?position_ms={position_ms}"), None).map(|_| ())
     }
 
     pub fn set_volume(&self, volume: u32) -> Result<(), String> {
+        let _transport = self.lock_transport();
         self.api("PUT", &format!("/me/player/volume?volume_percent={}", volume.min(100)), None).map(|_| ())
     }
 
@@ -876,6 +921,19 @@ fn is_retryable_play_error(error: &str) -> bool {
     error.contains("No active device")
         || error.contains("Device not found")
         || error.contains("Restriction violated")
+}
+
+fn is_transient_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 500 | 502 | 503 | 504)
+}
+
+fn is_transient_error(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+}
+
+fn retry_delay(retry_index: u32) -> Duration {
+    let factor = 1u64 << retry_index.min(2);
+    Duration::from_millis(RETRY_BASE_DELAY_MS * factor)
 }
 
 fn interpret_response(response: reqwest::blocking::Response) -> Result<Value, String> {
@@ -999,5 +1057,52 @@ fn wait_for_code(listener: TcpListener, expected_state: &str) -> Result<String, 
             }
             Err(error) => return Err(format!("Sign-in listener failed: {error}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_statuses_are_server_and_gateway_errors_only() {
+        for code in [500, 502, 503, 504] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            assert!(is_transient_status(status), "expected {code} to be transient");
+        }
+        for code in [200, 204, 400, 401, 403, 404, 429] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            assert!(!is_transient_status(status), "expected {code} not to be transient");
+        }
+    }
+
+    #[test]
+    fn retry_delay_backs_off_and_stays_bounded() {
+        assert_eq!(retry_delay(0), Duration::from_millis(200));
+        assert_eq!(retry_delay(1), Duration::from_millis(400));
+        assert_eq!(retry_delay(2), Duration::from_millis(800));
+        assert_eq!(retry_delay(10), Duration::from_millis(800));
+    }
+
+    #[test]
+    fn network_errors_are_classified_for_retry() {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build test client");
+        let builder_error = client
+            .get("not-a-valid-url")
+            .send()
+            .expect_err("invalid url should fail");
+        assert!(!is_transient_error(&builder_error));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
+        let addr = listener.local_addr().expect("loopback address");
+        drop(listener);
+        let connect_error = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .expect_err("closed port should fail");
+        assert!(is_transient_error(&connect_error));
     }
 }
