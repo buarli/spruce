@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (for example v0.2.0)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64:
+    name: Build and publish Linux x86_64 binary
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${DISPATCH_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [ -z "${tag}" ]; then
+            echo "::error::No release tag was provided."
+            exit 1
+          fi
+          echo "TAG=${tag}" >> "${GITHUB_ENV}"
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' spruce/Cargo.toml | head -n 1)"
+          if [ "v${version}" != "${TAG}" ]; then
+            echo "::error::Tag ${TAG} does not match spruce/Cargo.toml version ${version} (expected v${version})."
+            exit 1
+          fi
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xkb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spruce -> target
+
+      - name: Run tests
+        run: cargo test --locked --manifest-path spruce/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --release --locked --manifest-path spruce/Cargo.toml
+
+      - name: Package release archive
+        run: |
+          package_dir="dist/package"
+          mkdir -p "${package_dir}"
+          cp spruce/target/release/spruce "${package_dir}/spruce"
+          cp spruce/assets/icons/spruce.png "${package_dir}/spruce.png"
+          chmod 755 "${package_dir}/spruce"
+          tar -C "${package_dir}" -czf dist/spruce-linux-x86_64.tar.gz spruce spruce.png
+          (cd dist && sha256sum spruce-linux-x86_64.tar.gz > SHA256SUMS)
+          ls -lh dist
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/spruce-linux-x86_64.tar.gz dist/SHA256SUMS --clobber
+          else
+            gh release create "${TAG}" \
+              dist/spruce-linux-x86_64.tar.gz \
+              dist/SHA256SUMS \
+              --title "Spruce ${TAG}" \
+              --generate-notes
+          fi

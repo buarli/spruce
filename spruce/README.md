@@ -74,19 +74,39 @@ local caching, CSS parsing and the Soloist local playback process.
     `--accent`, `--radius`, and friends).
   - Expand, edit or add CSS files, then press **Reload CSS** in the drawer.
 
-## Build and run
+## Install
+
+Prebuilt binaries are published on GitHub, so installing the latest Spruce
+does **not** require Rust or a rebuild. On Linux x86_64, run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/buarli/spruce/main/install.sh | bash
+```
+
+The installer downloads the latest release archive and `SHA256SUMS` from
+[GitHub Releases](https://github.com/buarli/spruce/releases/latest), verifies
+the checksum, installs `spruce` to `~/.local/bin`, and writes the desktop
+launcher and icon under `~/.local/share`.
+
+Set `SPRUCE_VERSION=v0.2.0` to install a specific version, or
+`SPRUCE_INSTALL_DIR="$HOME/bin"` to choose a different binary location.
+The prebuilt binary targets Linux x86_64 with Wayland or X11 and needs the
+usual `libxcb`/`libxkbcommon` runtime libraries.
+
+## Build from source
 
 Requirements: Rust (via `~/.cargo/bin`) and the standard GPUI Linux build
-dependencies (Vulkan/GL, Wayland or X11, fontconfig, clang). No Node.js or
-WebKitGTK is needed.
+dependencies (Vulkan/GL, Wayland or X11, fontconfig, clang, `libxkbcommon` and
+`libxcb` development packages). No Node.js or WebKitGTK is needed.
 
 ```sh
 cd spruce
-cargo build --release
+cargo build --release --locked
 ./target/release/spruce
 ```
 
-To install the built binary and a desktop launcher into `~/.local`:
+To install the binary you just built, along with a desktop launcher, into
+`~/.local`:
 
 ```sh
 ./install.sh
