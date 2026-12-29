@@ -26,7 +26,7 @@ Exec="${bin_dir}/spruce"
 Icon=spruce
 Terminal=false
 Categories=AudioVideo;Audio;Player;
-Keywords=spruce;spotify;music;player;
+Keywords=spotify;music;player;
 StartupNotify=true
 StartupWMClass=spruce
 DESKTOP

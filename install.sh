@@ -65,7 +65,9 @@ cleanup() {
 trap cleanup EXIT
 
 echo "Downloading Spruce (${label})..."
-download "${base_url}/${asset}" "${tmpdir}/${asset}"
+if ! download "${base_url}/${asset}" "${tmpdir}/${asset}"; then
+  fail "Could not download ${asset} (${label}). Check your connection and that the release exists: https://github.com/${repo}/releases"
+fi
 
 if download "${base_url}/SHA256SUMS" "${tmpdir}/SHA256SUMS" 2>/dev/null; then
   if command -v sha256sum >/dev/null 2>&1; then
@@ -98,7 +100,7 @@ Exec="${bin_dir}/spruce"
 Icon=spruce
 Terminal=false
 Categories=AudioVideo;Audio;Player;
-Keywords=spruce;spotify;music;player;
+Keywords=spotify;music;player;
 StartupNotify=true
 StartupWMClass=spruce
 DESKTOP
